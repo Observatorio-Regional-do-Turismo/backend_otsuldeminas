@@ -58,8 +58,8 @@ class IGRViewSet(viewsets.ReadOnlyModelViewSet):
 # CIDADES ==============================================================================================================
 class CidadeViewSet(viewsets.ReadOnlyModelViewSet):
 	queryset = (
-		Cidade.objects.select_related("state", "igr", "information")
-		.prefetch_related("image_relations", "contact_relations")
+		Cidade.objects.select_related("state", "information")
+		.prefetch_related("igrs", "image_relations", "contact_relations")
 		.all()
 	)
 	serializer_class = CidadeSerializer
@@ -89,8 +89,8 @@ class EventoViewSet(viewsets.ReadOnlyModelViewSet):
 # PONTOS TURÍSTICOS ====================================================================================================
 class PontoTuristicoViewSet(viewsets.ReadOnlyModelViewSet):
 	queryset = (
-		PontoTuristico.objects.select_related("cidade", "cidade__state", "cidade__igr")
-		.prefetch_related("image_relations", "contact_relations")
+		PontoTuristico.objects.select_related("cidade", "cidade__state")
+		.prefetch_related("cidade__igrs", "image_relations", "contact_relations")
 		.all()
 	)
 	serializer_class = PontoTuristicoSerializer
@@ -118,8 +118,8 @@ class MapaOverviewView(APIView):
 
 	def get(self, request):
 		cidades_qs = (
-			Cidade.objects.select_related("state", "igr", "information")
-			.prefetch_related("image_relations", "contact_relations")
+			Cidade.objects.select_related("state", "information")
+			.prefetch_related("igrs", "image_relations", "contact_relations")
 			.annotate(
 				pontos_count=Count("pontos_turisticos", distinct=True),
 				eventos_count=Count("eventos", distinct=True),
@@ -160,7 +160,8 @@ class MapaOverviewView(APIView):
 					"ibge_code": cidade.ibge_code,
 					"state_name": cidade.state.name if cidade.state else None,
 					"state_abbreviation": cidade.state.abbreviation if cidade.state else None,
-					"igr_name": cidade.igr.name if cidade.igr else None,
+					"igr_ids": [igr.id for igr in cidade.igrs.all()],
+					"igr_name": ", ".join(igr.name for igr in cidade.igrs.all()) or None,
 					"latitude": float(cidade.latitude) if cidade.latitude is not None else None,
 					"longitude": float(cidade.longitude) if cidade.longitude is not None else None,
 					"cover_image": cover_url,
@@ -173,13 +174,15 @@ class MapaOverviewView(APIView):
 				}
 			)
 
-		pontos_qs = PontoTuristico.objects.select_related("cidade", "cidade__state", "cidade__igr").prefetch_related(
-			"image_relations", "contact_relations"
+		pontos_qs = PontoTuristico.objects.select_related("cidade", "cidade__state").prefetch_related(
+			"cidade__igrs", "image_relations", "contact_relations"
 		)
 		eventos_qs = Evento.objects.select_related("cidade", "cidade__state", "cidade__information").prefetch_related(
 			"image_relations", "contact_relations"
 		)
-		estabelecimentos_qs = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state", "cidade__igr").all()
+		estabelecimentos_qs = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state").prefetch_related(
+			"cidade__igrs"
+		)
 
 		return Response(
 			{
@@ -193,7 +196,7 @@ class MapaOverviewView(APIView):
 
 # LOCAIS GEORREFERENCIADOS (RESTAURANTES, HOSPEDAGENS E SERVIÇOS) =======================================================
 class EstabelecimentoGeoViewSet(viewsets.ReadOnlyModelViewSet):
-	queryset = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state", "cidade__igr").all()
+	queryset = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state").prefetch_related("cidade__igrs").all()
 	serializer_class = EstabelecimentoGeoSerializer
 	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = EstabelecimentoGeoFilter

@@ -1,18 +1,33 @@
+import json
 import os
+import re
+from zoneinfo import ZoneInfo
 
 import bleach
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils.text import slugify
+from django_celery_beat.models import ClockedSchedule, CrontabSchedule, IntervalSchedule, PeriodicTask
+from django_celery_beat.validators import (
+	day_of_month_validator,
+	day_of_week_validator,
+	hour_validator,
+	minute_validator,
+	month_of_year_validator,
+)
 from rest_framework import serializers
+
+from etl.schedule_defaults import ALLOWED_ETL_TASKS
 
 from .manager_auth import get_manager_allowed_cities, get_manager_scopes
 from .models import (
 	Cidade,
 	EstabelecimentoGeo,
+	Estado,
 	Evento,
 	GestorCidade,
 	GestorIGR,
@@ -81,12 +96,16 @@ def clean_rich_text(value):
 class ManagerCitySerializer(serializers.ModelSerializer):
 	description = serializers.CharField(required=False, allow_blank=True)
 	state_name = serializers.CharField(source="state.name", read_only=True)
+	igrs = serializers.SerializerMethodField()
 	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
 
 	class Meta:
 		model = Cidade
-		fields = ["id", "name", "slug", "description", "state", "state_name", "imagens"]
-		read_only_fields = ["id", "state", "state_name", "imagens"]
+		fields = ["id", "name", "slug", "description", "state", "state_name", "igrs", "imagens"]
+		read_only_fields = ["id", "state", "state_name", "igrs", "imagens"]
+
+	def get_igrs(self, obj):
+		return [{"id": igr.id, "name": igr.name, "slug": igr.slug} for igr in obj.igrs.all().order_by("name")]
 
 	def to_representation(self, instance):
 		data = super().to_representation(instance)
@@ -99,12 +118,16 @@ class ManagerCitySerializer(serializers.ModelSerializer):
 
 class ManagerIGRSerializer(serializers.ModelSerializer):
 	description = serializers.CharField(required=False, allow_blank=True)
+	cidades = serializers.SerializerMethodField()
 	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
 
 	class Meta:
 		model = IGR
-		fields = ["id", "name", "slug", "description", "imagens"]
-		read_only_fields = ["id", "imagens"]
+		fields = ["id", "name", "slug", "description", "cidades", "imagens"]
+		read_only_fields = ["id", "cidades", "imagens"]
+
+	def get_cidades(self, obj):
+		return [{"id": c.id, "name": c.name, "slug": c.slug} for c in obj.cidades.all().order_by("name")]
 
 	def to_representation(self, instance):
 		data = super().to_representation(instance)
@@ -163,14 +186,19 @@ class ManagerNoticiaSerializer(serializers.ModelSerializer):
 			if city is None and current_city is not None:
 				city = current_city
 			if igr is None and city is not None:
-				igr = city.igr
+				if current_igr is not None and city.igrs.filter(pk=current_igr.pk).exists():
+					igr = current_igr
+				else:
+					igr = city.igrs.first()
 			if igr is None and current_igr is not None:
 				igr = current_igr
 
 		city_is_in_scope = (
-			city is None or city == current_city or (current_igr is not None and city.igr_id == current_igr.pk)
+			city is None or city == current_city or (current_igr is not None and city.igrs.filter(pk=current_igr.pk).exists())
 		)
-		igr_is_in_scope = igr is None or igr == current_igr or (current_city is not None and current_city.igr_id == igr.pk)
+		igr_is_in_scope = (
+			igr is None or igr == current_igr or (current_city is not None and current_city.igrs.filter(pk=igr.pk).exists())
+		)
 
 		if not city_is_in_scope:
 			raise serializers.ValidationError({"cidade": "Você não pode associar notícias a esta cidade."})
@@ -400,12 +428,12 @@ class ManagerImagemSerializer(serializers.ModelSerializer):
 		if obj is None:
 			raise serializers.ValidationError({"target_id": "Registro de destino não encontrado."})
 
-		_, current_igr = get_manager_scopes(user)
+		current_city, current_igr = get_manager_scopes(user)
 		allowed_city_ids = set(get_manager_allowed_cities(user).values_list("id", flat=True))
 
 		in_scope = False
 		if target_type == "cidade":
-			in_scope = obj.pk in allowed_city_ids
+			in_scope = current_city is not None and obj.pk == current_city.pk
 		elif target_type == "igr":
 			in_scope = current_igr is not None and obj.pk == current_igr.pk
 		elif target_type in {"evento", "ponto_turistico"}:
@@ -614,3 +642,397 @@ class ManagerAdminPasswordResetSerializer(serializers.Serializer):
 		except DjangoValidationError as exc:
 			raise serializers.ValidationError({"new_password": list(exc.messages)}) from exc
 		return attrs
+
+
+# COORDENAÇÃO / SUPERUSUÁRIO: ESTADOS, IGRs, CIDADES E TASKS ETL ========================================================
+class ManagerAdminEstadoSerializer(serializers.ModelSerializer):
+	class Meta:
+		model = Estado
+		fields = ["id", "name", "slug", "abbreviation"]
+
+
+class ManagerAdminIGRSerializer(serializers.ModelSerializer):
+	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
+	description = serializers.CharField(required=False, allow_blank=True)
+	cidades_count = serializers.SerializerMethodField()
+
+	class Meta:
+		model = IGR
+		fields = ["id", "name", "slug", "description", "cidades_count"]
+		read_only_fields = ["id", "cidades_count"]
+
+	def get_cidades_count(self, obj):
+		return getattr(obj, "cidades_count", obj.cidades.count())
+
+	def to_representation(self, instance):
+		data = super().to_representation(instance)
+		data["description"] = clean_rich_text(data["description"])
+		return data
+
+	def validate_description(self, value):
+		return clean_rich_text(value)
+
+	def validate(self, attrs):
+		raw_slug = attrs.get("slug") or getattr(self.instance, "slug", "")
+		name = attrs.get("name") or getattr(self.instance, "name", "")
+		base_slug = slugify(raw_slug or name) or "igr"
+		qs = IGR.objects.exclude(pk=getattr(self.instance, "pk", None))
+		candidate = base_slug
+		counter = 2
+		while qs.filter(slug=candidate).exists():
+			candidate = f"{base_slug[:245]}-{counter}"
+			counter += 1
+		attrs["slug"] = candidate
+		return attrs
+
+
+class ManagerAdminCidadeSerializer(serializers.ModelSerializer):
+	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
+	description = serializers.CharField(required=False, allow_blank=True)
+	ibge_code = serializers.CharField(max_length=7, required=False, allow_blank=True, allow_null=True)
+	state_name = serializers.CharField(source="state.name", read_only=True)
+	igrs = serializers.PrimaryKeyRelatedField(many=True, queryset=IGR.objects.all(), required=False)
+	igrs_info = serializers.SerializerMethodField()
+
+	class Meta:
+		model = Cidade
+		fields = [
+			"id",
+			"name",
+			"slug",
+			"description",
+			"ibge_code",
+			"latitude",
+			"longitude",
+			"state",
+			"state_name",
+			"igrs",
+			"igrs_info",
+		]
+		read_only_fields = ["id", "state_name", "igrs_info"]
+		validators = []
+
+	def get_igrs_info(self, obj):
+		return [{"id": igr.id, "name": igr.name, "slug": igr.slug} for igr in obj.igrs.all().order_by("name")]
+
+	def to_representation(self, instance):
+		data = super().to_representation(instance)
+		data["description"] = clean_rich_text(data["description"])
+		return data
+
+	def validate_description(self, value):
+		return clean_rich_text(value)
+
+	def validate_ibge_code(self, value):
+		cleaned = (value or "").strip()
+		if not cleaned:
+			return None
+		if not re.fullmatch(r"\d{7}", cleaned):
+			raise serializers.ValidationError("O código IBGE deve conter exatamente 7 dígitos numéricos.")
+		qs = Cidade.objects.filter(ibge_code=cleaned).exclude(pk=getattr(self.instance, "pk", None))
+		if qs.exists():
+			raise serializers.ValidationError("Já existe outra cidade cadastrada com este código IBGE.")
+		return cleaned
+
+	def validate(self, attrs):
+		state = attrs.get("state") or getattr(self.instance, "state", None)
+		if state is None:
+			raise serializers.ValidationError({"state": "Selecione o estado da cidade."})
+		raw_slug = attrs.get("slug") or getattr(self.instance, "slug", "")
+		name = attrs.get("name") or getattr(self.instance, "name", "")
+		attrs["slug"] = self._unique_state_slug(state, raw_slug, name)
+		return attrs
+
+	def _unique_state_slug(self, state, raw_slug: str, name: str) -> str:
+		base_slug = slugify(raw_slug or name) or "cidade"
+		qs = Cidade.objects.filter(state=state).exclude(pk=getattr(self.instance, "pk", None))
+		candidate = base_slug
+		counter = 2
+		while qs.filter(slug=candidate).exists():
+			candidate = f"{base_slug[:245]}-{counter}"
+			counter += 1
+		return candidate
+
+	@transaction.atomic
+	def create(self, validated_data):
+		igrs = validated_data.pop("igrs", [])
+		cidade = super().create(validated_data)
+		if igrs:
+			cidade.igrs.set(igrs)
+		return cidade
+
+	@transaction.atomic
+	def update(self, instance, validated_data):
+		igrs = validated_data.pop("igrs", None)
+		cidade = super().update(instance, validated_data)
+		if igrs is not None:
+			cidade.igrs.set(igrs)
+		return cidade
+
+
+def _parse_task_kwargs(raw_kwargs: str) -> dict:
+	try:
+		parsed = json.loads(raw_kwargs or "{}")
+		return parsed if isinstance(parsed, dict) else {}
+	except (json.JSONDecodeError, TypeError):
+		return {}
+
+
+def _format_interval_pt(interval: IntervalSchedule) -> str:
+	labels = {
+		"minutes": ("minuto", "minutos"),
+		"hours": ("hora", "horas"),
+		"days": ("dia", "dias"),
+		"seconds": ("segundo", "segundos"),
+		"microseconds": ("microssegundo", "microssegundos"),
+	}
+	singular, plural = labels.get(interval.period, (interval.period, interval.period))
+	unit = singular if interval.every == 1 else plural
+	return f"A cada {interval.every} {unit}"
+
+
+def _format_crontab_pt(cron: CrontabSchedule) -> str:
+	hora = f"{cron.hour.zfill(2) if cron.hour.isdigit() else cron.hour}:{cron.minute.zfill(2) if cron.minute.isdigit() else cron.minute}"
+	if cron.day_of_month == "*" and cron.month_of_year == "*" and cron.day_of_week == "*":
+		return f"Diariamente às {hora}"
+	if cron.day_of_month == "*" and cron.month_of_year == "*":
+		return f"Semanalmente (dia {cron.day_of_week}) às {hora}"
+	if cron.month_of_year == "*" and cron.day_of_week == "*":
+		return f"Mensalmente no dia {cron.day_of_month} às {hora}"
+	return f"Cron ({cron.minute} {cron.hour} {cron.day_of_month} {cron.month_of_year} {cron.day_of_week})"
+
+
+class ManagerAdminPeriodicTaskSerializer(serializers.ModelSerializer):
+	label = serializers.SerializerMethodField()
+	category = serializers.SerializerMethodField()
+	task_description = serializers.SerializerMethodField()
+	allowed_params = serializers.SerializerMethodField()
+	kwargs_dict = serializers.SerializerMethodField()
+	schedule_type = serializers.SerializerMethodField()
+	schedule_display = serializers.SerializerMethodField()
+	crontab = serializers.SerializerMethodField()
+	interval = serializers.SerializerMethodField()
+	clocked = serializers.SerializerMethodField()
+
+	class Meta:
+		model = PeriodicTask
+		fields = [
+			"id",
+			"name",
+			"label",
+			"category",
+			"task",
+			"description",
+			"task_description",
+			"enabled",
+			"one_off",
+			"kwargs_dict",
+			"allowed_params",
+			"schedule_type",
+			"schedule_display",
+			"crontab",
+			"interval",
+			"clocked",
+			"last_run_at",
+			"total_run_count",
+			"date_changed",
+		]
+
+	def _meta_info(self, obj):
+		return ALLOWED_ETL_TASKS.get(obj.task, {})
+
+	def get_label(self, obj):
+		meta = self._meta_info(obj)
+		kw = _parse_task_kwargs(obj.kwargs)
+		arquivo = kw.get("nome_arquivo_servidor")
+		base = meta.get("label", obj.name)
+		return f"{base} ({arquivo})" if arquivo else base
+
+	def get_category(self, obj):
+		return self._meta_info(obj).get("category", "ETL")
+
+	def get_task_description(self, obj):
+		return self._meta_info(obj).get("description", obj.description or "")
+
+	def get_allowed_params(self, obj):
+		return self._meta_info(obj).get("params", [])
+
+	def get_kwargs_dict(self, obj):
+		return _parse_task_kwargs(obj.kwargs)
+
+	def get_schedule_type(self, obj):
+		if obj.clocked_id:
+			return "clocked"
+		if obj.interval_id:
+			return "interval"
+		return "crontab"
+
+	def get_schedule_display(self, obj):
+		if obj.clocked_id and obj.clocked:
+			return f"Execução única em {obj.clocked.clocked_time.strftime('%d/%m/%Y %H:%M')}"
+		if obj.interval_id and obj.interval:
+			return _format_interval_pt(obj.interval)
+		if obj.crontab_id and obj.crontab:
+			return _format_crontab_pt(obj.crontab)
+		return "Sem agendamento"
+
+	def get_crontab(self, obj):
+		if not obj.crontab_id or not obj.crontab:
+			return None
+		return {
+			"minute": obj.crontab.minute,
+			"hour": obj.crontab.hour,
+			"day_of_month": obj.crontab.day_of_month,
+			"month_of_year": obj.crontab.month_of_year,
+			"day_of_week": obj.crontab.day_of_week,
+		}
+
+	def get_interval(self, obj):
+		if not obj.interval_id or not obj.interval:
+			return None
+		return {
+			"every": obj.interval.every,
+			"period": obj.interval.period,
+		}
+
+	def get_clocked(self, obj):
+		if not obj.clocked_id or not obj.clocked:
+			return None
+		return {
+			"clocked_time": obj.clocked.clocked_time.isoformat(),
+		}
+
+
+class _CrontabInputSerializer(serializers.Serializer):
+	minute = serializers.CharField(max_length=240, default="*")
+	hour = serializers.CharField(max_length=96, default="*")
+	day_of_month = serializers.CharField(max_length=124, default="*")
+	month_of_year = serializers.CharField(max_length=64, default="*")
+	day_of_week = serializers.CharField(max_length=64, default="*")
+
+	def validate_minute(self, value):
+		minute_validator(value)
+		return value
+
+	def validate_hour(self, value):
+		hour_validator(value)
+		return value
+
+	def validate_day_of_month(self, value):
+		day_of_month_validator(value)
+		return value
+
+	def validate_month_of_year(self, value):
+		month_of_year_validator(value)
+		return value
+
+	def validate_day_of_week(self, value):
+		day_of_week_validator(value)
+		return value
+
+
+class _IntervalInputSerializer(serializers.Serializer):
+	every = serializers.IntegerField(min_value=1, max_value=36500)
+	period = serializers.ChoiceField(choices=["minutes", "hours", "days"])
+
+
+class _ClockedInputSerializer(serializers.Serializer):
+	clocked_time = serializers.DateTimeField()
+
+
+class ManagerAdminTaskUpdateSerializer(serializers.Serializer):
+	enabled = serializers.BooleanField(required=False)
+	one_off = serializers.BooleanField(required=False)
+	schedule_type = serializers.ChoiceField(choices=["crontab", "interval", "clocked"], required=False)
+	crontab = _CrontabInputSerializer(required=False)
+	interval = _IntervalInputSerializer(required=False)
+	clocked = _ClockedInputSerializer(required=False)
+
+	def validate(self, attrs):
+		schedule_type = attrs.get("schedule_type")
+		if schedule_type == "crontab" and "crontab" not in attrs:
+			raise serializers.ValidationError({"crontab": "Informe os campos do agendamento Crontab."})
+		if schedule_type == "interval" and "interval" not in attrs:
+			raise serializers.ValidationError({"interval": "Informe o intervalo e a unidade de frequência."})
+		if schedule_type == "clocked" and "clocked" not in attrs:
+			raise serializers.ValidationError({"clocked": "Informe a data e hora de execução."})
+		return attrs
+
+	@transaction.atomic
+	def update(self, instance, validated_data):
+		if "enabled" in validated_data:
+			instance.enabled = validated_data["enabled"]
+
+		schedule_type = validated_data.get("schedule_type")
+		if schedule_type == "crontab":
+			cron_data = validated_data["crontab"]
+			tz_name = getattr(settings, "CELERY_TIMEZONE", "America/Sao_Paulo") or "America/Sao_Paulo"
+			tz = ZoneInfo(tz_name)
+			cron_obj = CrontabSchedule.objects.filter(timezone=tz, **cron_data).first()
+			if cron_obj is None:
+				cron_obj = CrontabSchedule.objects.create(timezone=tz, **cron_data)
+			instance.crontab = cron_obj
+			instance.interval = None
+			instance.clocked = None
+			instance.solar = None
+			instance.one_off = bool(validated_data.get("one_off", False))
+		elif schedule_type == "interval":
+			iv_data = validated_data["interval"]
+			iv_obj = IntervalSchedule.objects.filter(**iv_data).first()
+			if iv_obj is None:
+				iv_obj = IntervalSchedule.objects.create(**iv_data)
+			instance.interval = iv_obj
+			instance.crontab = None
+			instance.clocked = None
+			instance.solar = None
+			instance.one_off = bool(validated_data.get("one_off", False))
+		elif schedule_type == "clocked":
+			clocked_time = validated_data["clocked"]["clocked_time"]
+			clocked_obj = ClockedSchedule.objects.filter(clocked_time=clocked_time).first()
+			if clocked_obj is None:
+				clocked_obj = ClockedSchedule.objects.create(clocked_time=clocked_time)
+			instance.clocked = clocked_obj
+			instance.crontab = None
+			instance.interval = None
+			instance.solar = None
+			instance.one_off = True
+		elif "one_off" in validated_data and not instance.clocked_id:
+			instance.one_off = validated_data["one_off"]
+
+		instance.save()
+		return instance
+
+
+class ManagerAdminTaskRunSerializer(serializers.Serializer):
+	cidade_id = serializers.IntegerField(required=False, allow_null=True, min_value=1)
+	data = serializers.CharField(required=False, allow_blank=True, max_length=7)
+	ano = serializers.IntegerField(required=False, allow_null=True, min_value=1990, max_value=2100)
+	mes = serializers.IntegerField(required=False, allow_null=True, min_value=1, max_value=12)
+
+	def validate_cidade_id(self, value):
+		if value is not None and not Cidade.objects.filter(pk=value).exists():
+			raise serializers.ValidationError("Cidade não encontrada.")
+		return value
+
+	def validate_data(self, value):
+		cleaned = (value or "").strip()
+		if cleaned and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", cleaned):
+			raise serializers.ValidationError("Informe a competência no formato YYYY-MM (ex.: 2026-09).")
+		return cleaned
+
+	def validate(self, attrs):
+		task_name = self.context.get("task_name")
+		allowed_param_names = {p["name"] for p in ALLOWED_ETL_TASKS.get(task_name, {}).get("params", [])}
+		overrides = {}
+		for key, val in attrs.items():
+			if val is None or val == "":
+				continue
+			if key not in allowed_param_names:
+				raise serializers.ValidationError({key: f"Parâmetro '{key}' não é aceito por esta task."})
+			overrides[key] = val
+		if task_name == "etl.tasks.task_coletar_arquivos_caged":
+			if ("ano" in overrides) != ("mes" in overrides):
+				raise serializers.ValidationError(
+					"Para coleta manual do CAGED, informe tanto ano quanto mês (ou deixe ambos vazios)."
+				)
+		return overrides

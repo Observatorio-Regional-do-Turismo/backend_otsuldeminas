@@ -25,7 +25,7 @@ class CidadeFilter(django_filters.FilterSet):
 	slug = django_filters.CharFilter(lookup_expr="iexact")
 	ibge_code = django_filters.CharFilter(lookup_expr="exact")
 	estado = django_filters.CharFilter(field_name="state__id", lookup_expr="exact")
-	igr = django_filters.CharFilter(field_name="igr__id", lookup_expr="exact")
+	igr = django_filters.CharFilter(field_name="igrs__id", lookup_expr="exact", distinct=True)
 
 	class Meta:
 		model = Cidade
@@ -37,7 +37,7 @@ class EventoFilter(django_filters.FilterSet):
 	slug = django_filters.CharFilter(lookup_expr="iexact")
 	cidade = django_filters.CharFilter(field_name="cidade__id", lookup_expr="exact")
 	estado = django_filters.CharFilter(field_name="cidade__state__id", lookup_expr="exact")
-	igr = django_filters.CharFilter(field_name="cidade__igr__id", lookup_expr="exact")
+	igr = django_filters.CharFilter(field_name="cidade__igrs__id", lookup_expr="exact", distinct=True)
 	ibge_code = django_filters.CharFilter(field_name="cidade__ibge_code", lookup_expr="exact")
 	is_featured = django_filters.BooleanFilter()
 	start_date = django_filters.IsoDateTimeFilter(lookup_expr="exact")
@@ -73,7 +73,7 @@ class PontoTuristicoFilter(django_filters.FilterSet):
 	is_featured = django_filters.BooleanFilter()
 	cidade = django_filters.CharFilter(field_name="cidade__id", lookup_expr="exact")
 	estado = django_filters.CharFilter(field_name="cidade__state__id", lookup_expr="exact")
-	igr = django_filters.CharFilter(field_name="cidade__igr__id", lookup_expr="exact")
+	igr = django_filters.CharFilter(field_name="cidade__igrs__id", lookup_expr="exact", distinct=True)
 	ibge_code = django_filters.CharFilter(field_name="cidade__ibge_code", lookup_expr="exact")
 
 	class Meta:
@@ -111,7 +111,7 @@ class EstabelecimentoGeoFilter(django_filters.FilterSet):
 	nome = django_filters.CharFilter(lookup_expr="icontains")
 	categoria = django_filters.CharFilter(lookup_expr="icontains")
 	cidade = django_filters.NumberFilter(field_name="cidade__id")
-	igr = django_filters.NumberFilter(field_name="cidade__igr__id")
+	igr = django_filters.NumberFilter(field_name="cidade__igrs__id", distinct=True)
 	estado = django_filters.NumberFilter(field_name="cidade__state__id")
 
 	class Meta:

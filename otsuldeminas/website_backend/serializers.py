@@ -66,18 +66,38 @@ class CidadeSerializer(serializers.ModelSerializer):
 	imagens = ImagemSerializer(many=True, required=False)
 	contatos = ContatoSerializer(many=True, required=False)
 	state_name = serializers.CharField(source="state.name", read_only=True)
-	igr_name = serializers.CharField(source="igr.name", read_only=True, allow_null=True)
+	igr = serializers.SerializerMethodField()
+	igr_ids = serializers.SerializerMethodField()
+	igr_name = serializers.SerializerMethodField()
+	igrs = serializers.SerializerMethodField()
 	description = serializers.SerializerMethodField()
 
 	class Meta:
 		model = Cidade
 		fields = [field.name for field in Cidade._meta.fields] + [
 			"state_name",
+			"igr",
+			"igr_ids",
 			"igr_name",
+			"igrs",
 			"contatos",
 			"imagens",
 		]
 		read_only_fields = ()
+
+	def get_igr(self, obj):
+		first = obj.igrs.first()
+		return first.id if first else None
+
+	def get_igr_ids(self, obj):
+		return [igr.id for igr in obj.igrs.all()]
+
+	def get_igr_name(self, obj):
+		names = [igr.name for igr in obj.igrs.all()]
+		return ", ".join(names) if names else None
+
+	def get_igrs(self, obj):
+		return [{"id": igr.id, "name": igr.name, "slug": igr.slug} for igr in obj.igrs.all()]
 
 	def get_description(self, obj):
 		return clean_rich_text(obj.description)
@@ -153,8 +173,9 @@ class PontoTuristicoSerializer(serializers.ModelSerializer):
 	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
 	cidade_slug = serializers.CharField(source="cidade.slug", read_only=True)
 	cidade_state_name = serializers.CharField(source="cidade.state.name", read_only=True)
-	igr_id = serializers.IntegerField(source="cidade.igr_id", read_only=True, allow_null=True)
-	igr_name = serializers.CharField(source="cidade.igr.name", read_only=True, allow_null=True)
+	igr_id = serializers.SerializerMethodField()
+	igr_ids = serializers.SerializerMethodField()
+	igr_name = serializers.SerializerMethodField()
 	latitude = serializers.SerializerMethodField()
 	longitude = serializers.SerializerMethodField()
 	description = serializers.SerializerMethodField()
@@ -166,10 +187,22 @@ class PontoTuristicoSerializer(serializers.ModelSerializer):
 			"cidade_slug",
 			"cidade_state_name",
 			"igr_id",
+			"igr_ids",
 			"igr_name",
 			"imagens",
 			"contatos",
 		]
+
+	def get_igr_id(self, obj):
+		first = obj.cidade.igrs.first()
+		return first.id if first else None
+
+	def get_igr_ids(self, obj):
+		return [igr.id for igr in obj.cidade.igrs.all()]
+
+	def get_igr_name(self, obj):
+		names = [igr.name for igr in obj.cidade.igrs.all()]
+		return ", ".join(names) if names else None
 
 	def get_description(self, obj):
 		return clean_rich_text(obj.description)
@@ -192,8 +225,9 @@ class EstabelecimentoGeoSerializer(serializers.ModelSerializer):
 	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
 	cidade_slug = serializers.CharField(source="cidade.slug", read_only=True)
 	cidade_state_name = serializers.CharField(source="cidade.state.name", read_only=True)
-	igr_id = serializers.IntegerField(source="cidade.igr_id", read_only=True, allow_null=True)
-	igr_name = serializers.CharField(source="cidade.igr.name", read_only=True, allow_null=True)
+	igr_id = serializers.SerializerMethodField()
+	igr_ids = serializers.SerializerMethodField()
+	igr_name = serializers.SerializerMethodField()
 
 	class Meta:
 		model = EstabelecimentoGeo
@@ -209,10 +243,22 @@ class EstabelecimentoGeoSerializer(serializers.ModelSerializer):
 			"cidade_slug",
 			"cidade_state_name",
 			"igr_id",
+			"igr_ids",
 			"igr_name",
 			"latitude",
 			"longitude",
 		]
+
+	def get_igr_id(self, obj):
+		first = obj.cidade.igrs.first()
+		return first.id if first else None
+
+	def get_igr_ids(self, obj):
+		return [igr.id for igr in obj.cidade.igrs.all()]
+
+	def get_igr_name(self, obj):
+		names = [igr.name for igr in obj.cidade.igrs.all()]
+		return ", ".join(names) if names else None
 
 
 # NOTÍCIAS =============================================================================================================

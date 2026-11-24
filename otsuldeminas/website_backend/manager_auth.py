@@ -30,11 +30,11 @@ def get_manager_scopes(user):
 def get_manager_allowed_cities(user):
 	cidade, igr = get_manager_scopes(user)
 	if cidade is not None and igr is not None:
-		return Cidade.objects.filter(pk=cidade.pk) | Cidade.objects.filter(igr_id=igr.pk)
+		return Cidade.objects.filter(Q(pk=cidade.pk) | Q(igrs=igr)).distinct()
 	if cidade is not None:
 		return Cidade.objects.filter(pk=cidade.pk)
 	if igr is not None:
-		return Cidade.objects.filter(igr_id=igr.pk)
+		return Cidade.objects.filter(igrs=igr).distinct()
 	return Cidade.objects.none()
 
 

@@ -1,7 +1,6 @@
 import os
 import environ
 from pathlib import Path
-from celery.schedules import crontab
 from django.templatetags.static import static
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -139,95 +138,9 @@ CELERY_RESULT_BACKEND = "django-db"
 CELERY_TIMEZONE = "America/Sao_Paulo"
 CELERY_ENABLE_UTC = True
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
-CELERY_BEAT_SCHEDULE = {
-	"collect-ibge-city-indicators-monthly": {
-		"task": "etl.tasks.task_coletar_indicadores_ibge",
-		"schedule": crontab(day_of_month=1, hour=3, minute=0),
-	},
-	"collect-rf-monthly-0": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=2, hour=0, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos0.zip",
-		},
-	},
-	"collect-rf-monthly-1": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=2, hour=3, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos1.zip",
-		},
-	},
-	"collect-rf-monthly-2": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=2, hour=5, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos2.zip",
-		},
-	},
-	"collect-rf-monthly-3": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=3, hour=0, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos3.zip",
-		},
-	},
-	"collect-rf-monthly-4": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=3, hour=2, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos4.zip",
-		},
-	},
-	"collect-rf-monthly-5": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=3, hour=4, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos5.zip",
-		},
-	},
-	"collect-rf-monthly-6": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=4, hour=0, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos6.zip",
-		},
-	},
-	"collect-rf-monthly-7": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=4, hour=2, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos7.zip",
-		},
-	},
-	"collect-rf-monthly-8": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=4, hour=4, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos8.zip",
-		},
-	},
-	"collect-rf-monthly-9": {
-		"task": "etl.tasks.task_coletar_arquivo_rf",
-		"schedule": crontab(day_of_month=5, hour=0, minute=0),
-		"kwargs": {
-			"nome_arquivo_servidor": "Estabelecimentos9.zip",
-		},
-	},
-	"collect-caged-monthly": {
-		"task": "etl.tasks.task_coletar_arquivos_caged",
-		"schedule": crontab(day_of_month=8, hour=0, minute=0),
-	},
-	"collect-rais-annually": {
-		"task": "etl.tasks,task_coletar_arquivos_rais",
-		"schedule": crontab(
-			minute=0,
-			hour=3,
-			day_of_month=10,
-			month_of_year="2,3,4",
-		),
-	},
-}
+# Periodic tasks are seeded via etl/schedule_defaults.py (migration 0003) and managed in DB
+# so runtime edits from /coordenacao persist across Celery Beat restarts.
+CELERY_BEAT_SCHEDULE = {}
 
 
 REST_FRAMEWORK = {

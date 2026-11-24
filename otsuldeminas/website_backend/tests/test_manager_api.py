@@ -1,7 +1,10 @@
+from unittest.mock import MagicMock, patch
+
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django_celery_beat.models import PeriodicTask
 from rest_framework.test import APIClient
 
 from website_backend.models import (
@@ -27,8 +30,8 @@ class ManagerApiTests(TestCase):
 			name="Caxambu",
 			slug="caxambu",
 			state=self.state,
-			igr=self.igr,
 		)
+		self.city.igrs.add(self.igr)
 		self.other_city = Cidade.objects.create(
 			name="Poços de Caldas",
 			slug="pocos-de-caldas",
@@ -400,3 +403,255 @@ class ManagerApiTests(TestCase):
 		)
 		self.assertEqual(throttled.status_code, 429)
 		cache.clear()
+
+	def test_igr_manager_can_attach_detach_multi_igr_cities_but_never_edit_city(self):
+		second_igr = IGR.objects.create(name="Terras Altas da Mantiqueira", slug="terras-altas")
+		user_model = get_user_model()
+		second_igr_manager = user_model.objects.create_user(
+			username="igr2-manager",
+			password="Second-IGR-Password-456!",
+		)
+		GestorIGR.objects.create(user=second_igr_manager, igr=second_igr)
+
+		self.client.force_authenticate(self.igr_manager)
+		avail_res = self.client.get("/backend/gestao/igrs/cidades-disponiveis/")
+		self.assertEqual(avail_res.status_code, 200)
+
+		# Anexa other_city à IGR 1
+		attach1 = self.client.post(
+			f"/backend/gestao/igrs/{self.igr.pk}/vincular-cidade/",
+			{"cidade_id": self.other_city.pk},
+			format="json",
+		)
+		self.assertEqual(attach1.status_code, 200)
+		self.assertTrue(self.other_city.igrs.filter(pk=self.igr.pk).exists())
+
+		# Outra IGR também pode anexar a mesma cidade (múltiplas IGRs permitidas)
+		self.client.force_authenticate(second_igr_manager)
+		attach2 = self.client.post(
+			f"/backend/gestao/igrs/{second_igr.pk}/vincular-cidade/",
+			{"cidade_id": self.other_city.pk},
+			format="json",
+		)
+		self.assertEqual(attach2.status_code, 200)
+		self.assertEqual(self.other_city.igrs.count(), 2)
+
+		# Gestor de IGR NÃO pode editar dados da cidade nem imagens da cidade
+		self.client.force_authenticate(self.igr_manager)
+		edit_city_res = self.client.patch(
+			f"/backend/gestao/cidades/{self.city.pk}/",
+			{"name": "Caxambu Hackeada"},
+			format="json",
+		)
+		self.assertEqual(edit_city_res.status_code, 403)
+		self.city.refresh_from_db()
+		self.assertEqual(self.city.name, "Caxambu")
+
+		gif_bytes = (
+			b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
+			b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+		)
+		city_img_res = self.client.post(
+			"/backend/gestao/imagens/",
+			{
+				"target_type": "cidade",
+				"target_id": self.city.pk,
+				"image": SimpleUploadedFile("foto.gif", gif_bytes, content_type="image/gif"),
+			},
+			format="multipart",
+		)
+		self.assertEqual(city_img_res.status_code, 400)
+
+		# Gestor de IGR pode desvincular cidade da sua IGR sem afetar outras IGRs
+		detach_res = self.client.post(
+			f"/backend/gestao/igrs/{self.igr.pk}/desvincular-cidade/",
+			{"cidade_id": self.other_city.pk},
+			format="json",
+		)
+		self.assertEqual(detach_res.status_code, 200)
+		self.assertFalse(self.other_city.igrs.filter(pk=self.igr.pk).exists())
+		self.assertTrue(self.other_city.igrs.filter(pk=second_igr.pk).exists())
+
+		# Gestor de cidade continua editando sua cidade normalmente
+		self.client.force_authenticate(self.city_manager)
+		city_ok = self.client.patch(
+			f"/backend/gestao/cidades/{self.city.pk}/",
+			{"description": "<p>Descrição atualizada pelo gestor municipal</p>"},
+			format="json",
+		)
+		self.assertEqual(city_ok.status_code, 200)
+
+	def test_city_manager_can_attach_detach_igrs_but_never_edit_igr(self):
+		second_igr = IGR.objects.create(name="Caminhos do Sul de Minas", slug="caminhos-do-sul")
+		self.client.force_authenticate(self.city_manager)
+
+		avail_res = self.client.get("/backend/gestao/cidades/igrs-disponiveis/")
+		self.assertEqual(avail_res.status_code, 200)
+		self.assertGreaterEqual(len(avail_res.data), 2)
+
+		attach_res = self.client.post(
+			f"/backend/gestao/cidades/{self.city.pk}/vincular-igr/",
+			{"igr_id": second_igr.pk},
+			format="json",
+		)
+		self.assertEqual(attach_res.status_code, 200)
+		self.assertEqual(self.city.igrs.count(), 2)
+
+		# Gestor de cidade NÃO pode editar a IGR nem imagens da IGR
+		edit_igr_res = self.client.patch(
+			f"/backend/gestao/igrs/{self.igr.pk}/",
+			{"name": "IGR Alterada Indevidamente"},
+			format="json",
+		)
+		self.assertEqual(edit_igr_res.status_code, 404)
+		self.igr.refresh_from_db()
+		self.assertEqual(self.igr.name, "Circuito das Águas")
+
+		gif_bytes = (
+			b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
+			b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+		)
+		igr_img_res = self.client.post(
+			"/backend/gestao/imagens/",
+			{
+				"target_type": "igr",
+				"target_id": self.igr.pk,
+				"image": SimpleUploadedFile("igr.gif", gif_bytes, content_type="image/gif"),
+			},
+			format="multipart",
+		)
+		self.assertEqual(igr_img_res.status_code, 400)
+
+		detach_res = self.client.post(
+			f"/backend/gestao/cidades/{self.city.pk}/desvincular-igr/",
+			{"igr_id": second_igr.pk},
+			format="json",
+		)
+		self.assertEqual(detach_res.status_code, 200)
+		self.assertEqual(list(self.city.igrs.values_list("pk", flat=True)), [self.igr.pk])
+
+		# Gestor de IGR continua editando sua IGR normalmente
+		self.client.force_authenticate(self.igr_manager)
+		igr_ok = self.client.patch(
+			f"/backend/gestao/igrs/{self.igr.pk}/",
+			{"description": "<p>Descrição oficial da IGR</p>"},
+			format="json",
+		)
+		self.assertEqual(igr_ok.status_code, 200)
+
+	def test_superuser_can_create_cidades_and_igrs_while_managers_are_forbidden(self):
+		user_model = get_user_model()
+		superuser = user_model.objects.create_superuser(
+			username="master-admin-ent",
+			email="master@observatorio.local",
+			password="Superuser-Strong-Password-999!",
+		)
+
+		self.client.force_authenticate(self.city_manager)
+		self.assertEqual(self.client.post("/backend/gestao/admin-igrs/", {"name": "X"}, format="json").status_code, 403)
+		self.assertEqual(
+			self.client.post(
+				"/backend/gestao/admin-cidades/",
+				{"name": "X", "state": self.state.pk},
+				format="json",
+			).status_code,
+			403,
+		)
+
+		self.client.force_authenticate(superuser)
+		igr_res = self.client.post(
+			"/backend/gestao/admin-igrs/",
+			{"name": "Serras Verdes", "description": "<p>Nova IGR</p>"},
+			format="json",
+		)
+		self.assertEqual(igr_res.status_code, 201)
+		new_igr_id = igr_res.data["id"]
+
+		city_res = self.client.post(
+			"/backend/gestao/admin-cidades/",
+			{
+				"name": "São Lourenço",
+				"state": self.state.pk,
+				"ibge_code": "3163706",
+				"igrs": [self.igr.pk, new_igr_id],
+				"latitude": "-22.116500",
+				"longitude": "-45.054200",
+			},
+			format="json",
+		)
+		self.assertEqual(city_res.status_code, 201)
+		self.assertEqual(city_res.data["slug"], "sao-lourenco")
+		self.assertEqual(len(city_res.data["igrs_info"]), 2)
+
+		public_res = self.client.get(f"/backend/cidades/{city_res.data['id']}/")
+		self.assertEqual(public_res.status_code, 200)
+		self.assertEqual(set(public_res.data["igr_ids"]), {self.igr.pk, new_igr_id})
+
+	def test_superuser_can_schedule_and_trigger_etl_tasks_while_managers_are_forbidden(self):
+		user_model = get_user_model()
+		superuser = user_model.objects.create_superuser(
+			username="master-admin-tasks",
+			email="tasks@observatorio.local",
+			password="Superuser-Strong-Password-999!",
+		)
+
+		self.client.force_authenticate(self.igr_manager)
+		self.assertEqual(self.client.get("/backend/gestao/admin-tasks/").status_code, 403)
+
+		self.client.force_authenticate(superuser)
+		list_res = self.client.get("/backend/gestao/admin-tasks/")
+		self.assertEqual(list_res.status_code, 200)
+		self.assertEqual(len(list_res.data), 13)
+		rais_task = next(item for item in list_res.data if item["name"] == "collect-rais-annually")
+		self.assertEqual(rais_task["task"], "etl.tasks.task_coletar_arquivos_rais")
+
+		ibge_task = next(item for item in list_res.data if item["name"] == "collect-ibge-city-indicators-monthly")
+		cron_patch = self.client.patch(
+			f"/backend/gestao/admin-tasks/{ibge_task['id']}/",
+			{
+				"enabled": True,
+				"schedule_type": "crontab",
+				"crontab": {
+					"minute": "30",
+					"hour": "6",
+					"day_of_month": "15",
+					"month_of_year": "*",
+					"day_of_week": "*",
+				},
+			},
+			format="json",
+		)
+		self.assertEqual(cron_patch.status_code, 200)
+		self.assertEqual(cron_patch.data["crontab"]["hour"], "6")
+
+		clocked_patch = self.client.patch(
+			f"/backend/gestao/admin-tasks/{ibge_task['id']}/",
+			{
+				"schedule_type": "clocked",
+				"clocked": {"clocked_time": "2026-12-01T08:00:00-03:00"},
+			},
+			format="json",
+		)
+		self.assertEqual(clocked_patch.status_code, 200)
+		self.assertEqual(clocked_patch.data["schedule_type"], "clocked")
+		self.assertTrue(clocked_patch.data["one_off"])
+		self.assertTrue(PeriodicTask.objects.get(pk=ibge_task["id"]).one_off)
+
+		with patch("website_backend.manager_views.celery_app.send_task") as mock_send:
+			mock_send.return_value = MagicMock(id="mock-celery-task-id")
+			run_res = self.client.post(
+				f"/backend/gestao/admin-tasks/{ibge_task['id']}/executar/",
+				{"cidade_id": self.city.pk},
+				format="json",
+			)
+			self.assertEqual(run_res.status_code, 202)
+			self.assertEqual(run_res.data["task_id"], "mock-celery-task-id")
+			mock_send.assert_called_once_with(
+				"etl.tasks.task_coletar_indicadores_ibge",
+				kwargs={"cidade_id": self.city.pk},
+			)
+
+		logs_res = self.client.get("/backend/gestao/admin-tasks/logs/")
+		self.assertEqual(logs_res.status_code, 200)
+		self.assertIn("operacoes", logs_res.data)
+		self.assertIn("task_results", logs_res.data)

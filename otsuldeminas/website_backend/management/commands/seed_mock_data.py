@@ -615,12 +615,14 @@ class Command(BaseCommand):
 				defaults={
 					"name": item["name"],
 					"ibge_code": item["ibge_code"],
-					"igr": igr_by_slug.get(item["igr_slug"]),
 					"latitude": item["lat"],
 					"longitude": item["lon"],
 					"description": item["description"],
 				},
 			)
+			igr_obj = igr_by_slug.get(item["igr_slug"])
+			if igr_obj is not None:
+				cidade.igrs.add(igr_obj)
 			city_by_slug[item["slug"]] = cidade
 			CidadeData.objects.update_or_create(cidade=cidade, defaults=item["info"])
 			if item["with_image"]:

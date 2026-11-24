@@ -111,6 +111,7 @@ class CidadeAdmin(CityScopedAdminMixin, ModelAdmin):
 	search_fields = ("name", "ibge_code")
 	prepopulated_fields = {"slug": ("name",)}
 	autocomplete_fields = ("state",)
+	filter_horizontal = ("igrs",)
 	inlines = [ImagemInline, ContatoInline, CidadeDataInline]
 
 	def has_add_permission(self, request):

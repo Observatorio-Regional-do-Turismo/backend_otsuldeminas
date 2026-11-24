@@ -144,7 +144,7 @@ class Cidade(InformacaoBasica):
 	)
 
 	state = models.ForeignKey(Estado, on_delete=models.CASCADE, related_name="cidades")
-	igr = models.ForeignKey(IGR, on_delete=models.SET_NULL, null=True, blank=True, related_name="cidades")
+	igrs = models.ManyToManyField(IGR, blank=True, related_name="cidades")
 	image_relations = GenericRelation(Imagem, related_query_name="cidade")
 	contact_relations = GenericRelation(Contato, related_query_name="cidade")
 

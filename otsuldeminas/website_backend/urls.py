@@ -12,7 +12,11 @@ from .views import (
 )
 from .manager_auth import csrf_token, manager_login, manager_logout, manager_session
 from .manager_views import (
+	ManagerAdminCidadeViewSet,
+	ManagerAdminEstadoViewSet,
 	ManagerAdminGestoresViewSet,
+	ManagerAdminIGRViewSet,
+	ManagerAdminTaskViewSet,
 	ManagerCityViewSet,
 	ManagerEventoViewSet,
 	ManagerIGRViewSet,
@@ -39,6 +43,10 @@ router.register(r"gestao/pontos-turisticos", ManagerPontoTuristicoViewSet, basen
 router.register(r"gestao/locais", ManagerLocalGeoViewSet, basename="gestao-local")
 router.register(r"gestao/imagens", ManagerImagemViewSet, basename="gestao-imagem")
 router.register(r"gestao/admin-gestores", ManagerAdminGestoresViewSet, basename="gestao-admin-gestores")
+router.register(r"gestao/admin-cidades", ManagerAdminCidadeViewSet, basename="gestao-admin-cidades")
+router.register(r"gestao/admin-igrs", ManagerAdminIGRViewSet, basename="gestao-admin-igrs")
+router.register(r"gestao/admin-estados", ManagerAdminEstadoViewSet, basename="gestao-admin-estados")
+router.register(r"gestao/admin-tasks", ManagerAdminTaskViewSet, basename="gestao-admin-tasks")
 
 urlpatterns = [
 	path("auth/csrf/", csrf_token, name="manager-csrf"),
