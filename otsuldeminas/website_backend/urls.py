@@ -1,7 +1,26 @@
 from rest_framework.routers import DefaultRouter
-from .views import CidadeViewSet, EstadoViewSet, EventoViewSet, NoticiaViewSet, PontoTuristicoViewSet, IGRViewSet
+from .views import (
+	CidadeViewSet,
+	EstabelecimentoGeoViewSet,
+	EstadoViewSet,
+	EventoViewSet,
+	IGRViewSet,
+	MapaOverviewView,
+	NoticiaViewSet,
+	PontoTuristicoViewSet,
+	SolicitacaoGestorCreateView,
+)
 from .manager_auth import csrf_token, manager_login, manager_logout, manager_session
-from .manager_views import ManagerCityViewSet, ManagerIGRViewSet, ManagerNoticiaViewSet
+from .manager_views import (
+	ManagerAdminGestoresViewSet,
+	ManagerCityViewSet,
+	ManagerEventoViewSet,
+	ManagerIGRViewSet,
+	ManagerImagemViewSet,
+	ManagerLocalGeoViewSet,
+	ManagerNoticiaViewSet,
+	ManagerPontoTuristicoViewSet,
+)
 from django.urls import path
 
 router = DefaultRouter()
@@ -10,14 +29,22 @@ router.register(r"cidades", CidadeViewSet, basename="cidade")
 router.register(r"igrs", IGRViewSet, basename="igr")
 router.register(r"eventos", EventoViewSet, basename="evento")
 router.register(r"pontos-turisticos", PontoTuristicoViewSet, basename="ponto-turistico")
+router.register(r"locais", EstabelecimentoGeoViewSet, basename="local")
 router.register(r"noticias", NoticiaViewSet, basename="noticia")
 router.register(r"gestao/cidades", ManagerCityViewSet, basename="gestao-cidade")
 router.register(r"gestao/igrs", ManagerIGRViewSet, basename="gestao-igr")
 router.register(r"gestao/noticias", ManagerNoticiaViewSet, basename="gestao-noticia")
+router.register(r"gestao/eventos", ManagerEventoViewSet, basename="gestao-evento")
+router.register(r"gestao/pontos-turisticos", ManagerPontoTuristicoViewSet, basename="gestao-ponto-turistico")
+router.register(r"gestao/locais", ManagerLocalGeoViewSet, basename="gestao-local")
+router.register(r"gestao/imagens", ManagerImagemViewSet, basename="gestao-imagem")
+router.register(r"gestao/admin-gestores", ManagerAdminGestoresViewSet, basename="gestao-admin-gestores")
 
 urlpatterns = [
-  path("auth/csrf/", csrf_token, name="manager-csrf"),
-  path("auth/login/", manager_login, name="manager-login"),
-  path("auth/logout/", manager_logout, name="manager-logout"),
-  path("auth/session/", manager_session, name="manager-session"),
+	path("auth/csrf/", csrf_token, name="manager-csrf"),
+	path("auth/login/", manager_login, name="manager-login"),
+	path("auth/logout/", manager_logout, name="manager-logout"),
+	path("auth/session/", manager_session, name="manager-session"),
+	path("mapa/", MapaOverviewView.as_view(), name="website-mapa"),
+	path("solicitacoes-gestor/", SolicitacaoGestorCreateView.as_view(), name="solicitacoes-gestor"),
 ] + router.urls
