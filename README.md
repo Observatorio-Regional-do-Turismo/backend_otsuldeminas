@@ -80,6 +80,7 @@ Acesse: http://localhost:8000/admin
 docker compose exec -t django uv run python manage.py create_manager cidade <usuario> <email> <slug-da-cidade>
 uv run python manage.py create_manager igr <usuario> <email> <slug-da-igr>
 
-gestor_pocos
-1234@Abcd
-teste@gmail.com
+docker compose exec django uv run python manage.py createsuperuser
+
+observatorio_admin
+ORT@IFPOCOS2026
