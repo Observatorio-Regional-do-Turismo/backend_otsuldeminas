@@ -8,6 +8,8 @@ dist/
 wheels/
 *.egg-info
 
+_media/
+
 # Virtual environments
 .venv
 
