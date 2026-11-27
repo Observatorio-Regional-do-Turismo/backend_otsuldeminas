@@ -1,3 +1,5 @@
+from django.db.models import Q
+from django.utils import timezone
 from django_filters import rest_framework as django_filters
 from .models import Cidade, EstabelecimentoGeo, Estado, Evento, IGR, Noticia, PontoTuristico
 
@@ -46,6 +48,16 @@ class EventoFilter(django_filters.FilterSet):
 	start_before = django_filters.IsoDateTimeFilter(field_name="start_date", lookup_expr="lte")
 	end_after = django_filters.IsoDateTimeFilter(field_name="end_date", lookup_expr="gte")
 	end_before = django_filters.IsoDateTimeFilter(field_name="end_date", lookup_expr="lte")
+	period = django_filters.CharFilter(method="filter_period")
+
+	def filter_period(self, queryset, _name, value):
+		now = timezone.now()
+		val = (value or "").strip().lower()
+		if val == "upcoming":
+			return queryset.filter(Q(end_date__gte=now) | Q(end_date__isnull=True, start_date__gte=now))
+		if val == "past":
+			return queryset.filter(Q(end_date__lt=now) | Q(end_date__isnull=True, start_date__lt=now))
+		return queryset
 
 	class Meta:
 		model = Evento
@@ -63,6 +75,7 @@ class EventoFilter(django_filters.FilterSet):
 			"start_before",
 			"end_after",
 			"end_before",
+			"period",
 		]
 
 
@@ -91,6 +104,15 @@ class NoticiaFilter(django_filters.FilterSet):
 	is_featured = django_filters.BooleanFilter()
 	published_after = django_filters.IsoDateTimeFilter(field_name="published_at", lookup_expr="gte")
 	published_before = django_filters.IsoDateTimeFilter(field_name="published_at", lookup_expr="lte")
+	scope = django_filters.CharFilter(method="filter_scope")
+
+	def filter_scope(self, queryset, _name, value):
+		val = (value or "").strip().lower()
+		if val == "cidades":
+			return queryset.filter(cidade__isnull=False)
+		if val == "igrs":
+			return queryset.filter(igr__isnull=False)
+		return queryset
 
 	class Meta:
 		model = Noticia
@@ -104,6 +126,7 @@ class NoticiaFilter(django_filters.FilterSet):
 			"is_featured",
 			"published_after",
 			"published_before",
+			"scope",
 		]
 
 

@@ -1,9 +1,10 @@
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth import get_user_model
+from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django_celery_beat.models import PeriodicTask
 from rest_framework.test import APIClient
 
@@ -18,6 +19,7 @@ from website_backend.models import (
 	Imagem,
 	Noticia,
 	PontoTuristico,
+	SolicitacaoGestor,
 )
 from website_backend.serializers import CidadeSerializer, IGRSerializer, NoticiaSerializer
 
@@ -655,3 +657,181 @@ class ManagerApiTests(TestCase):
 		self.assertEqual(logs_res.status_code, 200)
 		self.assertIn("operacoes", logs_res.data)
 		self.assertIn("task_results", logs_res.data)
+
+	def test_superuser_and_manager_can_upload_images_for_all_entities_including_restaurants(self):
+		gif_bytes = (
+			b"GIF87a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
+			b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+		)
+		user_model = get_user_model()
+		superuser = user_model.objects.create_superuser(
+			username="master-images",
+			email="images@observatorio.local",
+			password="Superuser-Strong-Password-999!",
+		)
+		local = EstabelecimentoGeo.objects.create(
+			nome="Restaurante Mineiro",
+			categoria="Alimentação",
+			cidade=self.city,
+			latitude=-21.96,
+			longitude=-44.93,
+		)
+		foreign_local = EstabelecimentoGeo.objects.create(
+			nome="Restaurante Externo",
+			categoria="Alimentação",
+			cidade=self.other_city,
+			latitude=-21.78,
+			longitude=-46.56,
+		)
+
+		# City manager can upload image to own city's restaurant, but NOT another city's restaurant
+		self.client.force_authenticate(self.city_manager)
+		ok_local_img = self.client.post(
+			"/backend/gestao/imagens/",
+			{
+				"target_type": "local",
+				"target_id": local.pk,
+				"image": SimpleUploadedFile("rest.gif", gif_bytes, content_type="image/gif"),
+				"is_cover": "true",
+			},
+			format="multipart",
+		)
+		self.assertEqual(ok_local_img.status_code, 201)
+
+		denied_local_img = self.client.post(
+			"/backend/gestao/imagens/",
+			{
+				"target_type": "local",
+				"target_id": foreign_local.pk,
+				"image": SimpleUploadedFile("rest2.gif", gif_bytes, content_type="image/gif"),
+			},
+			format="multipart",
+		)
+		self.assertEqual(denied_local_img.status_code, 400)
+
+		# Public /backend/locais/ exposes dynamic uploaded image
+		public_locais = self.client.get(f"/backend/locais/{local.pk}/")
+		self.assertEqual(public_locais.status_code, 200)
+		self.assertEqual(len(public_locais.data["imagens"]), 1)
+
+		# Superuser can upload images to ANY entity (IGR, foreign restaurant, etc.)
+		self.client.force_authenticate(superuser)
+		for target_type, target_id in [("igr", self.igr.pk), ("local", foreign_local.pk), ("cidade", self.other_city.pk)]:
+			upload_res = self.client.post(
+				"/backend/gestao/imagens/",
+				{
+					"target_type": target_type,
+					"target_id": target_id,
+					"image": SimpleUploadedFile(f"{target_type}.gif", gif_bytes, content_type="image/gif"),
+					"is_cover": "true",
+				},
+				format="multipart",
+			)
+			self.assertEqual(upload_res.status_code, 201)
+
+		self.assertEqual(self.igr.image_relations.count(), 1)
+		self.assertEqual(foreign_local.image_relations.count(), 1)
+		self.assertEqual(self.other_city.image_relations.count(), 1)
+
+	@override_settings(
+		EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+		DEFAULT_FROM_EMAIL="noreply@observatorio.local",
+		CONTACT_NOTIFICATION_EMAIL="coord@observatorio.local",
+		FRONTEND_URL="https://portal.observatorio.local",
+	)
+	def test_superuser_can_review_edit_approve_and_deny_credential_requests_with_email(self):
+		mail.outbox.clear()
+		user_model = get_user_model()
+		superuser = user_model.objects.create_superuser(
+			username="master-solicitacoes",
+			email="coord@observatorio.local",
+			password="Superuser-Strong-Password-999!",
+		)
+		pdf_file = SimpleUploadedFile(
+			"oficio_prefeitura.pdf",
+			b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+			content_type="application/pdf",
+		)
+		sol = SolicitacaoGestor.objects.create(
+			protocolo="SOL-2026-APP01",
+			nome="Carlos Almeida",
+			email="carlos@caxambu.mg.gov.br",
+			telefone="(35) 99999-1111",
+			cargo="Secretário de Turismo",
+			orgao="Prefeitura de Caxambu",
+			tipo_vinculo=SolicitacaoGestor.TipoVinculo.CIDADE,
+			cidade_nome="Caxambu",
+			username_sugerido="carlos.caxambu",
+			email_cadastro="carlos.login@caxambu.mg.gov.br",
+			documento_comprobatorio=pdf_file,
+		)
+
+		# Regular manager cannot list or download document
+		self.client.force_authenticate(self.city_manager)
+		self.assertEqual(self.client.get("/backend/gestao/admin-solicitacoes/").status_code, 403)
+		self.assertEqual(self.client.get(f"/backend/gestao/admin-solicitacoes/{sol.pk}/documento/").status_code, 403)
+
+		# Superuser lists, downloads document, edits details, and approves
+		self.client.force_authenticate(superuser)
+		list_res = self.client.get("/backend/gestao/admin-solicitacoes/")
+		self.assertEqual(list_res.status_code, 200)
+		self.assertEqual(list_res.data["summary"]["pendente"], 1)
+
+		doc_res = self.client.get(f"/backend/gestao/admin-solicitacoes/{sol.pk}/documento/")
+		self.assertEqual(doc_res.status_code, 200)
+		self.assertEqual(doc_res["X-Content-Type-Options"], "nosniff")
+		doc_res.close()
+
+		approve_res = self.client.post(
+			f"/backend/gestao/admin-solicitacoes/{sol.pk}/aprovar/",
+			{
+				"username": "gestor_caxambu_novo",
+				"password": "Nova-Senha-Segura-2026!",
+				"email": "carlos.login@caxambu.mg.gov.br",
+				"first_name": "Carlos",
+				"last_name": "Almeida",
+				"cidade": self.city.pk,
+				"igr": None,
+				"is_staff": False,
+				"observacao_analise": "Ofício conferido e validado.",
+			},
+			format="json",
+		)
+		self.assertEqual(approve_res.status_code, 200)
+		self.assertTrue(approve_res.data["email_enviado"])
+		sol.refresh_from_db()
+		self.assertEqual(sol.status, SolicitacaoGestor.Status.APROVADA)
+		self.assertIsNotNone(sol.usuario_criado)
+		self.assertEqual(sol.usuario_criado.username, "gestor_caxambu_novo")
+		self.assertTrue(sol.usuario_criado.check_password("Nova-Senha-Segura-2026!"))
+		self.assertTrue(GestorCidade.objects.filter(user=sol.usuario_criado, cidade=self.city).exists())
+
+		self.assertEqual(len(mail.outbox), 1)
+		approved_mail = mail.outbox[0]
+		self.assertEqual(approved_mail.to, ["carlos.login@caxambu.mg.gov.br"])
+		self.assertIn("gestor_caxambu_novo", approved_mail.body)
+		self.assertIn("Nova-Senha-Segura-2026!", approved_mail.body)
+		self.assertIn("https://portal.observatorio.local/acesso", approved_mail.body)
+		self.assertIn("TUTORIAL", approved_mail.body.upper())
+
+		# Deny another request
+		sol2 = SolicitacaoGestor.objects.create(
+			protocolo="SOL-2026-DEN01",
+			nome="Teste Recusa",
+			email="recusa@exemplo.com",
+			telefone="(35) 98888-0000",
+			cargo="Assessora",
+			tipo_vinculo=SolicitacaoGestor.TipoVinculo.IGR,
+			igr_nome="Circuito das Águas",
+		)
+		deny_res = self.client.post(
+			f"/backend/gestao/admin-solicitacoes/{sol2.pk}/recusar/",
+			{"observacao_analise": "Documento ilegível.", "notificar_solicitante": True},
+			format="json",
+		)
+		self.assertEqual(deny_res.status_code, 200)
+		self.assertTrue(deny_res.data["email_enviado"])
+		sol2.refresh_from_db()
+		self.assertEqual(sol2.status, SolicitacaoGestor.Status.RECUSADA)
+		self.assertEqual(len(mail.outbox), 2)
+		self.assertIn("Documento ilegível.", mail.outbox[1].body)

@@ -1,7 +1,13 @@
-from django.conf import settings
+import logging
+import mimetypes
+import os
+
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Count, Q
+from django.db import transaction
+from django.db.models import Case, Count, IntegerField, Q, When
+from django.http import FileResponse
+from django.utils import timezone
 from django_celery_beat.models import PeriodicTask
 from django_celery_results.models import TaskResult
 from rest_framework import mixins, permissions, status, viewsets
@@ -15,14 +21,21 @@ from etl.models import LogOperacao
 from etl.schedule_defaults import ALLOWED_ETL_TASKS, ensure_default_periodic_tasks
 from otsuldeminas.celery import app as celery_app
 
+from .emails import send_request_approved_email, send_request_denied_email
 from .manager_auth import get_manager_allowed_cities, get_manager_scopes
 from .manager_serializers import (
 	ManagerAdminCidadeSerializer,
 	ManagerAdminEstadoSerializer,
+	ManagerAdminEventoSerializer,
 	ManagerAdminGestorSerializer,
 	ManagerAdminIGRSerializer,
+	ManagerAdminLocalGeoSerializer,
+	ManagerAdminNoticiaSerializer,
 	ManagerAdminPasswordResetSerializer,
 	ManagerAdminPeriodicTaskSerializer,
+	ManagerAdminPontoTuristicoSerializer,
+	ManagerAdminSolicitacaoAprovarSerializer,
+	ManagerAdminSolicitacaoSerializer,
 	ManagerAdminTaskRunSerializer,
 	ManagerAdminTaskUpdateSerializer,
 	ManagerCitySerializer,
@@ -35,7 +48,21 @@ from .manager_serializers import (
 	TARGET_MODELS,
 	_parse_task_kwargs,
 )
-from .models import Cidade, EstabelecimentoGeo, Estado, Evento, IGR, Imagem, Noticia, PontoTuristico
+from .models import (
+	Cidade,
+	EstabelecimentoGeo,
+	Estado,
+	Evento,
+	GestorCidade,
+	GestorIGR,
+	IGR,
+	Imagem,
+	Noticia,
+	PontoTuristico,
+	SolicitacaoGestor,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class IsAssignedManager(permissions.BasePermission):
@@ -43,6 +70,13 @@ class IsAssignedManager(permissions.BasePermission):
 		if not request.user or not request.user.is_authenticated:
 			return False
 		return any(get_manager_scopes(request.user))
+
+
+class IsAssignedManagerOrSuperUser(permissions.BasePermission):
+	def has_permission(self, request, _view):
+		if not request.user or not request.user.is_authenticated or not request.user.is_active:
+			return False
+		return bool(request.user.is_superuser or any(get_manager_scopes(request.user)))
 
 
 class ManagerViewSet(viewsets.ModelViewSet):
@@ -226,37 +260,49 @@ class ManagerLocalGeoViewSet(ManagerViewSet):
 
 	def get_queryset(self):
 		allowed_ids = get_manager_allowed_cities(self.request.user).values_list("id", flat=True)
-		return EstabelecimentoGeo.objects.filter(cidade_id__in=allowed_ids).select_related("cidade").order_by("nome")
+		return (
+			EstabelecimentoGeo.objects.filter(cidade_id__in=allowed_ids)
+			.select_related("cidade")
+			.prefetch_related("image_relations")
+			.order_by("nome")
+		)
 
 
-class ManagerImagemViewSet(ManagerViewSet):
+class ManagerImagemViewSet(viewsets.ModelViewSet):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsAssignedManagerOrSuperUser]
 	serializer_class = ManagerImagemSerializer
 	parser_classes = [MultiPartParser, FormParser, JSONParser]
 
 	def get_queryset(self):
 		user = self.request.user
-		current_city, igr = get_manager_scopes(user)
-		allowed_city_ids = list(get_manager_allowed_cities(user).values_list("id", flat=True))
+		if user.is_superuser:
+			qs = Imagem.objects.select_related("content_type").all()
+		else:
+			current_city, igr = get_manager_scopes(user)
+			allowed_city_ids = list(get_manager_allowed_cities(user).values_list("id", flat=True))
 
-		evento_ids = list(Evento.objects.filter(cidade_id__in=allowed_city_ids).values_list("id", flat=True))
-		ponto_ids = list(PontoTuristico.objects.filter(cidade_id__in=allowed_city_ids).values_list("id", flat=True))
-		noticia_scope = Q(cidade_id__in=allowed_city_ids)
-		if igr is not None:
-			noticia_scope |= Q(igr_id=igr.pk)
-		noticia_ids = list(Noticia.objects.filter(noticia_scope).values_list("id", flat=True))
+			evento_ids = list(Evento.objects.filter(cidade_id__in=allowed_city_ids).values_list("id", flat=True))
+			ponto_ids = list(PontoTuristico.objects.filter(cidade_id__in=allowed_city_ids).values_list("id", flat=True))
+			local_ids = list(EstabelecimentoGeo.objects.filter(cidade_id__in=allowed_city_ids).values_list("id", flat=True))
+			noticia_scope = Q(cidade_id__in=allowed_city_ids)
+			if igr is not None:
+				noticia_scope |= Q(igr_id=igr.pk)
+			noticia_ids = list(Noticia.objects.filter(noticia_scope).values_list("id", flat=True))
 
-		cts = ContentType.objects.get_for_models(Cidade, IGR, Evento, PontoTuristico, Noticia)
-		scope = (
-			Q(content_type=cts[Evento], object_id__in=evento_ids)
-			| Q(content_type=cts[PontoTuristico], object_id__in=ponto_ids)
-			| Q(content_type=cts[Noticia], object_id__in=noticia_ids)
-		)
-		if current_city is not None:
-			scope |= Q(content_type=cts[Cidade], object_id=current_city.pk)
-		if igr is not None:
-			scope |= Q(content_type=cts[IGR], object_id=igr.pk)
+			cts = ContentType.objects.get_for_models(Cidade, IGR, Evento, PontoTuristico, Noticia, EstabelecimentoGeo)
+			scope = (
+				Q(content_type=cts[Evento], object_id__in=evento_ids)
+				| Q(content_type=cts[PontoTuristico], object_id__in=ponto_ids)
+				| Q(content_type=cts[Noticia], object_id__in=noticia_ids)
+				| Q(content_type=cts[EstabelecimentoGeo], object_id__in=local_ids)
+			)
+			if current_city is not None:
+				scope |= Q(content_type=cts[Cidade], object_id=current_city.pk)
+			if igr is not None:
+				scope |= Q(content_type=cts[IGR], object_id=igr.pk)
 
-		qs = Imagem.objects.filter(scope).select_related("content_type")
+			qs = Imagem.objects.filter(scope).select_related("content_type")
 
 		target_type = self.request.query_params.get("target_type")
 		target_id = self.request.query_params.get("target_id")
@@ -332,7 +378,11 @@ class ManagerAdminIGRViewSet(viewsets.ModelViewSet):
 	serializer_class = ManagerAdminIGRSerializer
 
 	def get_queryset(self):
-		return IGR.objects.annotate(cidades_count=Count("cidades", distinct=True)).order_by("name")
+		qs = IGR.objects.prefetch_related("image_relations").annotate(cidades_count=Count("cidades", distinct=True))
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(Q(name__icontains=search) | Q(slug__icontains=search))
+		return qs.order_by("name")
 
 
 class ManagerAdminCidadeViewSet(viewsets.ModelViewSet):
@@ -341,7 +391,269 @@ class ManagerAdminCidadeViewSet(viewsets.ModelViewSet):
 	serializer_class = ManagerAdminCidadeSerializer
 
 	def get_queryset(self):
-		return Cidade.objects.select_related("state").prefetch_related("igrs").order_by("name")
+		qs = Cidade.objects.select_related("state").prefetch_related("igrs", "image_relations")
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(
+				Q(name__icontains=search) | Q(ibge_code__icontains=search) | Q(igrs__name__icontains=search)
+			).distinct()
+		return qs.order_by("name")
+
+
+class ManagerAdminEventoViewSet(viewsets.ModelViewSet):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsSuperUser]
+	serializer_class = ManagerAdminEventoSerializer
+
+	def get_queryset(self):
+		qs = Evento.objects.select_related("cidade").prefetch_related("image_relations")
+		cidade_id = self.request.query_params.get("cidade")
+		if cidade_id and str(cidade_id).isdigit():
+			qs = qs.filter(cidade_id=int(cidade_id))
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(Q(name__icontains=search) | Q(cidade__name__icontains=search))
+		return qs.order_by("-start_date", "name")
+
+
+class ManagerAdminNoticiaViewSet(viewsets.ModelViewSet):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsSuperUser]
+	serializer_class = ManagerAdminNoticiaSerializer
+
+	def get_queryset(self):
+		qs = Noticia.objects.select_related("cidade", "igr").prefetch_related("image_relations")
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(
+				Q(title__icontains=search)
+				| Q(category__icontains=search)
+				| Q(cidade__name__icontains=search)
+				| Q(igr__name__icontains=search)
+			)
+		return qs.order_by("-published_at", "-id")
+
+
+class ManagerAdminPontoTuristicoViewSet(viewsets.ModelViewSet):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsSuperUser]
+	serializer_class = ManagerAdminPontoTuristicoSerializer
+
+	def get_queryset(self):
+		qs = PontoTuristico.objects.select_related("cidade").prefetch_related("image_relations")
+		cidade_id = self.request.query_params.get("cidade")
+		if cidade_id and str(cidade_id).isdigit():
+			qs = qs.filter(cidade_id=int(cidade_id))
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(Q(name__icontains=search) | Q(category__icontains=search) | Q(cidade__name__icontains=search))
+		return qs.order_by("-is_featured", "-popularity", "name")
+
+
+class ManagerAdminLocalGeoViewSet(viewsets.ModelViewSet):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsSuperUser]
+	serializer_class = ManagerAdminLocalGeoSerializer
+
+	def get_queryset(self):
+		qs = EstabelecimentoGeo.objects.select_related("cidade").prefetch_related("image_relations")
+		cidade_id = self.request.query_params.get("cidade")
+		if cidade_id and str(cidade_id).isdigit():
+			qs = qs.filter(cidade_id=int(cidade_id))
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(Q(nome__icontains=search) | Q(categoria__icontains=search) | Q(cidade__name__icontains=search))
+		return qs.order_by("nome")
+
+
+class ManagerAdminSolicitacaoViewSet(
+	mixins.ListModelMixin,
+	mixins.RetrieveModelMixin,
+	mixins.UpdateModelMixin,
+	mixins.DestroyModelMixin,
+	viewsets.GenericViewSet,
+):
+	authentication_classes = [SessionAuthentication]
+	permission_classes = [permissions.IsAuthenticated, IsSuperUser]
+	serializer_class = ManagerAdminSolicitacaoSerializer
+	http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+
+	def get_queryset(self):
+		qs = SolicitacaoGestor.objects.select_related("usuario_criado", "analisado_por").annotate(
+			status_priority=Case(
+				When(status=SolicitacaoGestor.Status.PENDENTE, then=0),
+				When(status=SolicitacaoGestor.Status.APROVADA, then=1),
+				default=2,
+				output_field=IntegerField(),
+			)
+		)
+		status_param = (self.request.query_params.get("status") or "").strip().lower()
+		if status_param in {
+			SolicitacaoGestor.Status.PENDENTE,
+			SolicitacaoGestor.Status.APROVADA,
+			SolicitacaoGestor.Status.RECUSADA,
+		}:
+			qs = qs.filter(status=status_param)
+		search = (self.request.query_params.get("search") or "").strip()
+		if search:
+			qs = qs.filter(
+				Q(protocolo__icontains=search)
+				| Q(nome__icontains=search)
+				| Q(email__icontains=search)
+				| Q(email_cadastro__icontains=search)
+				| Q(username_sugerido__icontains=search)
+				| Q(cidade_nome__icontains=search)
+				| Q(igr_nome__icontains=search)
+				| Q(orgao__icontains=search)
+			)
+		return qs.order_by("status_priority", "-created_at", "-id")
+
+	def list(self, request, *args, **kwargs):
+		response = super().list(request, *args, **kwargs)
+		counts_raw = SolicitacaoGestor.objects.values("status").annotate(total=Count("id"))
+		counts = {row["status"]: row["total"] for row in counts_raw}
+		if isinstance(response.data, dict):
+			response.data["summary"] = {
+				"pendente": counts.get(SolicitacaoGestor.Status.PENDENTE, 0),
+				"aprovada": counts.get(SolicitacaoGestor.Status.APROVADA, 0),
+				"recusada": counts.get(SolicitacaoGestor.Status.RECUSADA, 0),
+				"total": sum(counts.values()),
+			}
+		return response
+
+	@action(detail=True, methods=["get"], url_path="documento")
+	def documento(self, request, pk=None):
+		solicitacao = self.get_object()
+		if not solicitacao.documento_comprobatorio or not solicitacao.documento_comprobatorio.name:
+			return Response({"detail": "Esta solicitação não possui documento anexado."}, status=status.HTTP_404_NOT_FOUND)
+		try:
+			file_handle = solicitacao.documento_comprobatorio.open("rb")
+		except OSError:
+			return Response({"detail": "Arquivo comprobatório não encontrado no servidor."}, status=status.HTTP_404_NOT_FOUND)
+
+		filename = os.path.basename(solicitacao.documento_comprobatorio.name)
+		content_type, _ = mimetypes.guess_type(filename)
+		as_attachment = request.query_params.get("download") == "1"
+		response = FileResponse(
+			file_handle,
+			as_attachment=as_attachment,
+			filename=filename,
+			content_type=content_type or "application/octet-stream",
+		)
+		response["X-Content-Type-Options"] = "nosniff"
+		return response
+
+	@action(detail=True, methods=["post"], url_path="aprovar")
+	def aprovar(self, request, pk=None):
+		solicitacao = self.get_object()
+		if solicitacao.status == SolicitacaoGestor.Status.APROVADA:
+			return Response({"detail": "Esta solicitação já foi aprovada anteriormente."}, status=status.HTTP_400_BAD_REQUEST)
+
+		serializer = ManagerAdminSolicitacaoAprovarSerializer(data=request.data)
+		serializer.is_valid(raise_exception=True)
+		data = serializer.validated_data
+
+		user_model = get_user_model()
+		cidade = data.get("cidade")
+		igr = data.get("igr")
+		raw_password = data["password"]
+
+		with transaction.atomic():
+			user = user_model.objects.create_user(
+				username=data["username"],
+				email=data["email"],
+				password=raw_password,
+				first_name=data.get("first_name", ""),
+				last_name=data.get("last_name", ""),
+				is_active=True,
+				is_staff=bool(data.get("is_staff", False)),
+				is_superuser=False,
+			)
+			if cidade is not None:
+				GestorCidade.objects.create(user=user, cidade=cidade)
+			if igr is not None:
+				GestorIGR.objects.create(user=user, igr=igr)
+
+			solicitacao.username_sugerido = user.username
+			solicitacao.email_cadastro = data["email"]
+			if cidade is not None:
+				solicitacao.cidade_nome = cidade.name
+			if igr is not None:
+				solicitacao.igr_nome = igr.name
+			if data.get("observacao_analise"):
+				solicitacao.observacao_analise = data["observacao_analise"]
+			solicitacao.status = SolicitacaoGestor.Status.APROVADA
+			solicitacao.usuario_criado = user
+			solicitacao.analisado_por = request.user
+			solicitacao.analisado_em = timezone.now()
+			solicitacao.save()
+
+		email_enviado = False
+		email_erro = ""
+		try:
+			send_request_approved_email(
+				solicitacao,
+				username=user.username,
+				password=raw_password,
+				recipient_email=data["email"],
+				cidade_name=cidade.name if cidade else None,
+				igr_name=igr.name if igr else None,
+			)
+			email_enviado = True
+		except Exception as exc:
+			logger.exception("Falha ao enviar e-mail de aprovação da solicitação %s", solicitacao.protocolo)
+			email_erro = str(exc)[:500]
+			solicitacao.erro_envio_email = email_erro
+			solicitacao.save(update_fields=["erro_envio_email"])
+
+		return Response(
+			{
+				"solicitacao": ManagerAdminSolicitacaoSerializer(solicitacao, context={"request": request}).data,
+				"gestor": ManagerAdminGestorSerializer(user, context={"request": request}).data,
+				"email_enviado": email_enviado,
+				"email_erro": email_erro,
+			},
+			status=status.HTTP_200_OK,
+		)
+
+	@action(detail=True, methods=["post"], url_path="recusar")
+	def recusar(self, request, pk=None):
+		solicitacao = self.get_object()
+		if solicitacao.status == SolicitacaoGestor.Status.APROVADA:
+			return Response(
+				{"detail": "Não é possível recusar uma solicitação que já foi aprovada."},
+				status=status.HTTP_400_BAD_REQUEST,
+			)
+
+		motivo = (request.data.get("observacao_analise") or "").strip()
+		notificar = request.data.get("notificar_solicitante", True)
+		if isinstance(notificar, str):
+			notificar = notificar.strip().lower() not in {"false", "0", "no"}
+
+		solicitacao.status = SolicitacaoGestor.Status.RECUSADA
+		solicitacao.observacao_analise = motivo
+		solicitacao.analisado_por = request.user
+		solicitacao.analisado_em = timezone.now()
+		solicitacao.save(update_fields=["status", "observacao_analise", "analisado_por", "analisado_em"])
+
+		email_enviado = False
+		email_erro = ""
+		if notificar and (solicitacao.email_cadastro or solicitacao.email):
+			try:
+				send_request_denied_email(solicitacao, motivo=motivo)
+				email_enviado = True
+			except Exception as exc:
+				logger.exception("Falha ao enviar e-mail de recusa da solicitação %s", solicitacao.protocolo)
+				email_erro = str(exc)[:500]
+
+		return Response(
+			{
+				"solicitacao": ManagerAdminSolicitacaoSerializer(solicitacao, context={"request": request}).data,
+				"email_enviado": email_enviado,
+				"email_erro": email_erro,
+			},
+			status=status.HTTP_200_OK,
+		)
 
 
 class ManagerAdminTaskViewSet(viewsets.GenericViewSet):

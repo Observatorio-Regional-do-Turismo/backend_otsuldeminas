@@ -253,6 +253,7 @@ class EstabelecimentoGeoAdmin(ModelAdmin):
 	list_filter = ("categoria", "cidade__state", "cidade")
 	search_fields = ("nome", "cnpj_completo", "cidade__name")
 	autocomplete_fields = ("cidade",)
+	inlines = [ImagemInline]
 
 
 @admin.register(SolicitacaoGestor)
@@ -264,9 +265,10 @@ class SolicitacaoGestorAdmin(ModelAdmin):
 		"tipo_vinculo",
 		"cidade_nome",
 		"igr_nome",
+		"status",
 		"email_enviado",
 		"created_at",
 	)
-	list_filter = ("tipo_vinculo", "email_enviado", "status")
-	search_fields = ("protocolo", "nome", "email", "cidade_nome", "igr_nome")
-	readonly_fields = ("created_at",)
+	list_filter = ("status", "tipo_vinculo", "email_enviado")
+	search_fields = ("protocolo", "nome", "email", "username_sugerido", "cidade_nome", "igr_nome")
+	readonly_fields = ("created_at", "analisado_em", "analisado_por", "usuario_criado")

@@ -2,6 +2,7 @@ from datetime import timedelta
 
 from django.contrib.contenttypes.models import ContentType
 from django.core import mail
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -195,6 +196,45 @@ class PublicApiAndSeedTests(TestCase):
 	)
 	def test_solicitacao_gestor_sends_notification_email_and_saves_record(self):
 		mail.outbox.clear()
+		# Missing document must be rejected
+		missing_doc = self.client.post(
+			"/backend/solicitacoes-gestor/",
+			{
+				"nome": "Maria Silva",
+				"email": "maria@prefeitura.mg.gov.br",
+				"telefone": "(35) 99999-0000",
+				"cargo": "Diretora de Turismo",
+				"tipoVinculo": "cidade",
+				"cidadeNome": "Poços de Caldas",
+			},
+			format="multipart",
+		)
+		self.assertEqual(missing_doc.status_code, 400)
+		self.assertIn("documento_comprobatorio", missing_doc.data)
+
+		# Spoofed PDF must be rejected
+		spoofed = SimpleUploadedFile("oficio.pdf", b"NOT-A-PDF", content_type="application/pdf")
+		spoof_res = self.client.post(
+			"/backend/solicitacoes-gestor/",
+			{
+				"nome": "Maria Silva",
+				"email": "maria@prefeitura.mg.gov.br",
+				"telefone": "(35) 99999-0000",
+				"cargo": "Diretora de Turismo",
+				"tipoVinculo": "cidade",
+				"cidadeNome": "Poços de Caldas",
+				"documento_comprobatorio": spoofed,
+			},
+			format="multipart",
+		)
+		self.assertEqual(spoof_res.status_code, 400)
+
+		# Valid PDF document succeeds and sends branded HTML + plaintext email with attachment
+		valid_pdf = SimpleUploadedFile(
+			"portaria_nomeacao.pdf",
+			b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n",
+			content_type="application/pdf",
+		)
 		res = self.client.post(
 			"/backend/solicitacoes-gestor/",
 			{
@@ -205,11 +245,13 @@ class PublicApiAndSeedTests(TestCase):
 				"orgao": "Secretaria de Turismo",
 				"tipoVinculo": "cidade",
 				"cidadeNome": "Poços de Caldas",
-				"modulos": ["eventos", "noticias"],
+				"usernameSugerido": "maria.pocos",
+				"modulos": '["eventos", "noticias"]',
 				"justificativa": "Cadastro de agenda municipal.",
 				"protocolo": "SOL-2026-TEST1",
+				"documento_comprobatorio": valid_pdf,
 			},
-			format="json",
+			format="multipart",
 		)
 		self.assertEqual(res.status_code, 201)
 		self.assertTrue(res.data["email_enviado"])
@@ -221,3 +263,26 @@ class PublicApiAndSeedTests(TestCase):
 		self.assertIn("SOL-2026-TEST1", sent.subject)
 		self.assertIn("Maria Silva", sent.body)
 		self.assertIn("Poços de Caldas", sent.body)
+		self.assertEqual(len(sent.attachments), 1)
+
+	def test_flexible_pagination_supports_10_for_carousels_and_20_for_lists(self):
+		now = timezone.now()
+		Evento.objects.bulk_create(
+			[
+				Evento(
+					name=f"Evento {i}",
+					slug=f"evento-{i}",
+					cidade=self.city,
+					start_date=now + timedelta(days=i),
+				)
+				for i in range(25)
+			]
+		)
+		default_res = self.client.get("/backend/eventos/")
+		self.assertEqual(default_res.status_code, 200)
+		self.assertEqual(default_res.data["count"], 25)
+		self.assertEqual(len(default_res.data["results"]), 20)
+
+		carousel_res = self.client.get("/backend/eventos/?page_size=10")
+		self.assertEqual(carousel_res.status_code, 200)
+		self.assertEqual(len(carousel_res.data["results"]), 10)

@@ -1,3 +1,7 @@
+import json
+import os
+
+from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 from .manager_serializers import clean_rich_text
 from .models import (
@@ -13,6 +17,43 @@ from .models import (
 	PontoTuristico,
 	SolicitacaoGestor,
 )
+
+MAX_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024
+ALLOWED_DOCUMENT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp"}
+
+
+def validate_representation_document(file_obj):
+	if file_obj is None:
+		return None
+	if getattr(file_obj, "size", 0) > MAX_DOCUMENT_UPLOAD_BYTES:
+		raise serializers.ValidationError("O documento excede o limite máximo permitido de 10 MB.")
+	ext = os.path.splitext(getattr(file_obj, "name", "") or "")[1].lower()
+	if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+		raise serializers.ValidationError("Formato não permitido. Envie PDF, PNG, JPG ou WEBP.")
+
+	pos = file_obj.tell() if hasattr(file_obj, "tell") else None
+	try:
+		if hasattr(file_obj, "seek"):
+			file_obj.seek(0)
+		header = file_obj.read(16)
+		if hasattr(file_obj, "seek"):
+			file_obj.seek(0)
+		if ext == ".pdf":
+			if not header.startswith(b"%PDF-"):
+				raise serializers.ValidationError("Arquivo PDF inválido ou corrompido.")
+		else:
+			try:
+				with Image.open(file_obj) as img:
+					img.verify()
+			except (UnidentifiedImageError, OSError, ValueError) as exc:
+				raise serializers.ValidationError("Arquivo de imagem inválido ou corrompido.") from exc
+			finally:
+				if hasattr(file_obj, "seek"):
+					file_obj.seek(0)
+	finally:
+		if pos is not None and hasattr(file_obj, "seek"):
+			file_obj.seek(pos)
+	return file_obj
 
 
 # IMAGENS ==============================================================================================================
@@ -86,8 +127,8 @@ class CidadeSerializer(serializers.ModelSerializer):
 		read_only_fields = ()
 
 	def get_igr(self, obj):
-		first = obj.igrs.first()
-		return first.id if first else None
+		igrs = list(obj.igrs.all())
+		return igrs[0].id if igrs else None
 
 	def get_igr_ids(self, obj):
 		return [igr.id for igr in obj.igrs.all()]
@@ -194,8 +235,8 @@ class PontoTuristicoSerializer(serializers.ModelSerializer):
 		]
 
 	def get_igr_id(self, obj):
-		first = obj.cidade.igrs.first()
-		return first.id if first else None
+		igrs = list(obj.cidade.igrs.all())
+		return igrs[0].id if igrs else None
 
 	def get_igr_ids(self, obj):
 		return [igr.id for igr in obj.cidade.igrs.all()]
@@ -222,6 +263,7 @@ class PontoTuristicoSerializer(serializers.ModelSerializer):
 
 # LOCAIS GEORREFERENCIADOS =============================================================================================
 class EstabelecimentoGeoSerializer(serializers.ModelSerializer):
+	imagens = ImagemSerializer(many=True, read_only=True)
 	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
 	cidade_slug = serializers.CharField(source="cidade.slug", read_only=True)
 	cidade_state_name = serializers.CharField(source="cidade.state.name", read_only=True)
@@ -247,11 +289,12 @@ class EstabelecimentoGeoSerializer(serializers.ModelSerializer):
 			"igr_name",
 			"latitude",
 			"longitude",
+			"imagens",
 		]
 
 	def get_igr_id(self, obj):
-		first = obj.cidade.igrs.first()
-		return first.id if first else None
+		igrs = list(obj.cidade.igrs.all())
+		return igrs[0].id if igrs else None
 
 	def get_igr_ids(self, obj):
 		return [igr.id for igr in obj.cidade.igrs.all()]
@@ -296,7 +339,8 @@ class NoticiaSerializer(serializers.ModelSerializer):
 		]
 
 	def get_image(self, obj):
-		image = obj.imagens.filter(is_cover=True).first() or obj.imagens.first()
+		images = list(obj.image_relations.all())
+		image = next((img for img in images if img.is_cover), None) or (images[0] if images else None)
 		if image is None:
 			return None
 		request = self.context.get("request")
@@ -320,7 +364,10 @@ class SolicitacaoGestorSerializer(serializers.ModelSerializer):
 	cidadeNome = serializers.CharField(source="cidade_nome", required=False, allow_blank=True)
 	igrNome = serializers.CharField(source="igr_nome", required=False, allow_blank=True)
 	emailCadastro = serializers.EmailField(source="email_cadastro", required=False, allow_blank=True)
+	usernameSugerido = serializers.CharField(source="username_sugerido", max_length=150, required=False, allow_blank=True)
+	documentoComprobatorio = serializers.FileField(source="documento_comprobatorio", required=False, write_only=True)
 	protocolo = serializers.CharField(max_length=40, required=False, allow_blank=True)
+	modulos = serializers.JSONField(required=False)
 
 	class Meta:
 		model = SolicitacaoGestor
@@ -339,9 +386,13 @@ class SolicitacaoGestorSerializer(serializers.ModelSerializer):
 			"igr_nome",
 			"igrNome",
 			"modulos",
+			"username_sugerido",
+			"usernameSugerido",
 			"email_cadastro",
 			"emailCadastro",
 			"justificativa",
+			"documento_comprobatorio",
+			"documentoComprobatorio",
 			"status",
 			"email_enviado",
 			"created_at",
@@ -351,9 +402,11 @@ class SolicitacaoGestorSerializer(serializers.ModelSerializer):
 			"tipo_vinculo": {"required": False},
 			"cidade_nome": {"required": False, "allow_blank": True},
 			"igr_nome": {"required": False, "allow_blank": True},
+			"username_sugerido": {"required": False, "allow_blank": True},
 			"email_cadastro": {"required": False, "allow_blank": True},
 			"orgao": {"required": False, "allow_blank": True},
 			"justificativa": {"required": False, "allow_blank": True},
+			"documento_comprobatorio": {"required": False},
 		}
 
 	def validate_nome(self, value):
@@ -368,9 +421,38 @@ class SolicitacaoGestorSerializer(serializers.ModelSerializer):
 	def validate_igr_nome(self, value):
 		return _strip_header_newlines(value)
 
+	def validate_username_sugerido(self, value):
+		return _strip_header_newlines(value)
+
+	def validate_modulos(self, value):
+		if isinstance(value, str):
+			cleaned = value.strip()
+			if not cleaned:
+				return []
+			try:
+				parsed = json.loads(cleaned)
+				if isinstance(parsed, list):
+					return [str(item).strip() for item in parsed if str(item).strip()]
+			except json.JSONDecodeError:
+				return [part.strip() for part in cleaned.split(",") if part.strip()]
+		if isinstance(value, list):
+			return [str(item).strip() for item in value if str(item).strip()]
+		return []
+
+	def validate_documento_comprobatorio(self, value):
+		return validate_representation_document(value)
+
 	def validate(self, attrs):
 		if not attrs.get("tipo_vinculo"):
 			attrs["tipo_vinculo"] = SolicitacaoGestor.TipoVinculo.CIDADE
 		if not attrs.get("email_cadastro"):
 			attrs["email_cadastro"] = attrs.get("email", "")
+		if not attrs.get("documento_comprobatorio"):
+			raise serializers.ValidationError(
+				{
+					"documento_comprobatorio": (
+						"Anexe um documento comprobatório (PDF ou imagem) que ateste sua representação institucional."
+					)
+				}
+			)
 		return attrs

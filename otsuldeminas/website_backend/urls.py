@@ -14,8 +14,13 @@ from .manager_auth import csrf_token, manager_login, manager_logout, manager_ses
 from .manager_views import (
 	ManagerAdminCidadeViewSet,
 	ManagerAdminEstadoViewSet,
+	ManagerAdminEventoViewSet,
 	ManagerAdminGestoresViewSet,
 	ManagerAdminIGRViewSet,
+	ManagerAdminLocalGeoViewSet,
+	ManagerAdminNoticiaViewSet,
+	ManagerAdminPontoTuristicoViewSet,
+	ManagerAdminSolicitacaoViewSet,
 	ManagerAdminTaskViewSet,
 	ManagerCityViewSet,
 	ManagerEventoViewSet,
@@ -45,6 +50,15 @@ router.register(r"gestao/imagens", ManagerImagemViewSet, basename="gestao-imagem
 router.register(r"gestao/admin-gestores", ManagerAdminGestoresViewSet, basename="gestao-admin-gestores")
 router.register(r"gestao/admin-cidades", ManagerAdminCidadeViewSet, basename="gestao-admin-cidades")
 router.register(r"gestao/admin-igrs", ManagerAdminIGRViewSet, basename="gestao-admin-igrs")
+router.register(r"gestao/admin-eventos", ManagerAdminEventoViewSet, basename="gestao-admin-eventos")
+router.register(r"gestao/admin-noticias", ManagerAdminNoticiaViewSet, basename="gestao-admin-noticias")
+router.register(
+	r"gestao/admin-pontos-turisticos",
+	ManagerAdminPontoTuristicoViewSet,
+	basename="gestao-admin-pontos-turisticos",
+)
+router.register(r"gestao/admin-locais", ManagerAdminLocalGeoViewSet, basename="gestao-admin-locais")
+router.register(r"gestao/admin-solicitacoes", ManagerAdminSolicitacaoViewSet, basename="gestao-admin-solicitacoes")
 router.register(r"gestao/admin-estados", ManagerAdminEstadoViewSet, basename="gestao-admin-estados")
 router.register(r"gestao/admin-tasks", ManagerAdminTaskViewSet, basename="gestao-admin-tasks")
 

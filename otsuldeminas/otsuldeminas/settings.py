@@ -144,8 +144,8 @@ CELERY_BEAT_SCHEDULE = {}
 
 
 REST_FRAMEWORK = {
-	"DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
-	"PAGE_SIZE": 10,
+	"DEFAULT_PAGINATION_CLASS": "website_backend.pagination.StandardPageNumberPagination",
+	"PAGE_SIZE": 20,
 	"DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 	"DEFAULT_THROTTLE_CLASSES": [
 		"rest_framework.throttling.AnonRateThrottle",
@@ -246,3 +246,4 @@ EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD")
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 EMAIL_NOTIFICATION_TO = env("EMAIL_NOTIFICATION_TO", default=EMAIL_HOST_USER)
 CONTACT_NOTIFICATION_EMAIL = env("CONTACT_NOTIFICATION_EMAIL", default="observatoriodoturismomg@gmail.com")
+FRONTEND_URL = env("FRONTEND_URL", default="")

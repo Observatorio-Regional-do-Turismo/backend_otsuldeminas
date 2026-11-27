@@ -35,6 +35,7 @@ from .models import (
 	Imagem,
 	Noticia,
 	PontoTuristico,
+	SolicitacaoGestor,
 )
 
 MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -346,6 +347,7 @@ class ManagerLocalGeoSerializer(serializers.ModelSerializer):
 	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all(), required=False)
 	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
 	cnpj_completo = serializers.CharField(max_length=14, required=False, allow_blank=True, allow_null=True)
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
 
 	class Meta:
 		model = EstabelecimentoGeo
@@ -360,8 +362,9 @@ class ManagerLocalGeoSerializer(serializers.ModelSerializer):
 			"cidade_name",
 			"latitude",
 			"longitude",
+			"imagens",
 		]
-		read_only_fields = ["id", "cidade_name"]
+		read_only_fields = ["id", "cidade_name", "imagens"]
 
 	def validate_cnpj_completo(self, value):
 		cleaned = (value or "").strip()
@@ -378,6 +381,8 @@ TARGET_MODELS = {
 	"evento": Evento,
 	"ponto_turistico": PontoTuristico,
 	"noticia": Noticia,
+	"local": EstabelecimentoGeo,
+	"estado": Estado,
 }
 
 
@@ -428,6 +433,9 @@ class ManagerImagemSerializer(serializers.ModelSerializer):
 		if obj is None:
 			raise serializers.ValidationError({"target_id": "Registro de destino não encontrado."})
 
+		if user.is_superuser:
+			return ContentType.objects.get_for_model(model_cls), obj.pk
+
 		current_city, current_igr = get_manager_scopes(user)
 		allowed_city_ids = set(get_manager_allowed_cities(user).values_list("id", flat=True))
 
@@ -436,7 +444,7 @@ class ManagerImagemSerializer(serializers.ModelSerializer):
 			in_scope = current_city is not None and obj.pk == current_city.pk
 		elif target_type == "igr":
 			in_scope = current_igr is not None and obj.pk == current_igr.pk
-		elif target_type in {"evento", "ponto_turistico"}:
+		elif target_type in {"evento", "ponto_turistico", "local"}:
 			in_scope = obj.cidade_id in allowed_city_ids
 		elif target_type == "noticia":
 			in_scope = (obj.cidade_id and obj.cidade_id in allowed_city_ids) or (
@@ -655,11 +663,12 @@ class ManagerAdminIGRSerializer(serializers.ModelSerializer):
 	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
 	description = serializers.CharField(required=False, allow_blank=True)
 	cidades_count = serializers.SerializerMethodField()
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
 
 	class Meta:
 		model = IGR
-		fields = ["id", "name", "slug", "description", "cidades_count"]
-		read_only_fields = ["id", "cidades_count"]
+		fields = ["id", "name", "slug", "description", "cidades_count", "imagens"]
+		read_only_fields = ["id", "cidades_count", "imagens"]
 
 	def get_cidades_count(self, obj):
 		return getattr(obj, "cidades_count", obj.cidades.count())
@@ -693,6 +702,7 @@ class ManagerAdminCidadeSerializer(serializers.ModelSerializer):
 	state_name = serializers.CharField(source="state.name", read_only=True)
 	igrs = serializers.PrimaryKeyRelatedField(many=True, queryset=IGR.objects.all(), required=False)
 	igrs_info = serializers.SerializerMethodField()
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
 
 	class Meta:
 		model = Cidade
@@ -708,8 +718,9 @@ class ManagerAdminCidadeSerializer(serializers.ModelSerializer):
 			"state_name",
 			"igrs",
 			"igrs_info",
+			"imagens",
 		]
-		read_only_fields = ["id", "state_name", "igrs_info"]
+		read_only_fields = ["id", "state_name", "igrs_info", "imagens"]
 		validators = []
 
 	def get_igrs_info(self, obj):
@@ -1036,3 +1047,280 @@ class ManagerAdminTaskRunSerializer(serializers.Serializer):
 					"Para coleta manual do CAGED, informe tanto ano quanto mês (ou deixe ambos vazios)."
 				)
 		return overrides
+
+
+# COORDENAÇÃO / SUPERUSUÁRIO: CONTEÚDOS E IMAGENS (EVENTOS, NOTÍCIAS, ATRATIVOS, RESTAURANTES/LOCAIS) ===================
+class ManagerAdminEventoSerializer(serializers.ModelSerializer):
+	description = serializers.CharField(required=False, allow_blank=True)
+	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
+	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all())
+	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
+
+	class Meta:
+		model = Evento
+		fields = [
+			"id",
+			"name",
+			"slug",
+			"description",
+			"start_date",
+			"end_date",
+			"is_featured",
+			"popularity",
+			"latitude",
+			"longitude",
+			"cidade",
+			"cidade_name",
+			"imagens",
+		]
+		read_only_fields = ["id", "cidade_name", "imagens"]
+		validators = []
+
+	def to_representation(self, instance):
+		data = super().to_representation(instance)
+		data["description"] = clean_rich_text(data["description"])
+		return data
+
+	def validate_description(self, value):
+		return clean_rich_text(value)
+
+	def validate(self, attrs):
+		city = attrs.get("cidade") or getattr(self.instance, "cidade", None)
+		if city is None:
+			raise serializers.ValidationError({"cidade": "Selecione o município do evento."})
+		start_date = attrs.get("start_date", getattr(self.instance, "start_date", None))
+		end_date = attrs.get("end_date", getattr(self.instance, "end_date", None))
+		if start_date and end_date and end_date < start_date:
+			raise serializers.ValidationError({"end_date": "A data de término deve ser igual ou posterior à data de início."})
+		raw_slug = attrs.get("slug") or getattr(self.instance, "slug", "")
+		name = attrs.get("name") or getattr(self.instance, "name", "")
+		attrs["slug"] = _unique_city_slug(Evento, city, raw_slug, name, getattr(self.instance, "pk", None))
+		return attrs
+
+
+class ManagerAdminNoticiaSerializer(serializers.ModelSerializer):
+	content = serializers.CharField(required=False, allow_blank=True)
+	summary = serializers.CharField(required=False, allow_blank=True)
+	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
+	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all(), required=False, allow_null=True)
+	igr = serializers.PrimaryKeyRelatedField(queryset=IGR.objects.all(), required=False, allow_null=True)
+	cidade_name = serializers.CharField(source="cidade.name", read_only=True, allow_null=True)
+	igr_name = serializers.CharField(source="igr.name", read_only=True, allow_null=True)
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
+	tags = serializers.ListField(child=serializers.CharField(max_length=50), required=False, allow_empty=True)
+
+	class Meta:
+		model = Noticia
+		fields = [
+			"id",
+			"title",
+			"slug",
+			"summary",
+			"content",
+			"published_at",
+			"is_featured",
+			"cidade",
+			"cidade_name",
+			"igr",
+			"igr_name",
+			"category",
+			"author",
+			"source_url",
+			"tags",
+			"imagens",
+		]
+		read_only_fields = ["id", "cidade_name", "igr_name", "imagens"]
+
+	def to_representation(self, instance):
+		data = super().to_representation(instance)
+		data["content"] = clean_rich_text(data["content"])
+		return data
+
+	def validate_content(self, value):
+		return clean_rich_text(value)
+
+	def validate(self, attrs):
+		raw_slug = attrs.get("slug") or getattr(self.instance, "slug", "")
+		title_for_slug = attrs.get("title") or getattr(self.instance, "title", "")
+		base_slug = slugify(raw_slug or title_for_slug) or "noticia"
+		qs = Noticia.objects.exclude(pk=getattr(self.instance, "pk", None))
+		candidate = base_slug
+		counter = 2
+		while qs.filter(slug=candidate).exists():
+			candidate = f"{base_slug[:245]}-{counter}"
+			counter += 1
+		attrs["slug"] = candidate
+		return attrs
+
+
+class ManagerAdminPontoTuristicoSerializer(serializers.ModelSerializer):
+	description = serializers.CharField(required=False, allow_blank=True)
+	slug = serializers.SlugField(max_length=255, required=False, allow_blank=True)
+	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all())
+	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
+
+	class Meta:
+		model = PontoTuristico
+		fields = [
+			"id",
+			"name",
+			"slug",
+			"category",
+			"description",
+			"is_featured",
+			"popularity",
+			"latitude",
+			"longitude",
+			"cidade",
+			"cidade_name",
+			"imagens",
+		]
+		read_only_fields = ["id", "cidade_name", "imagens"]
+		validators = []
+
+	def to_representation(self, instance):
+		data = super().to_representation(instance)
+		data["description"] = clean_rich_text(data["description"])
+		return data
+
+	def validate_description(self, value):
+		return clean_rich_text(value)
+
+	def validate(self, attrs):
+		city = attrs.get("cidade") or getattr(self.instance, "cidade", None)
+		if city is None:
+			raise serializers.ValidationError({"cidade": "Selecione o município do ponto turístico."})
+		raw_slug = attrs.get("slug") or getattr(self.instance, "slug", "")
+		name = attrs.get("name") or getattr(self.instance, "name", "")
+		attrs["slug"] = _unique_city_slug(PontoTuristico, city, raw_slug, name, getattr(self.instance, "pk", None))
+		return attrs
+
+
+class ManagerAdminLocalGeoSerializer(serializers.ModelSerializer):
+	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all())
+	cidade_name = serializers.CharField(source="cidade.name", read_only=True)
+	cnpj_completo = serializers.CharField(max_length=14, required=False, allow_blank=True, allow_null=True)
+	imagens = ManagerImageSummarySerializer(many=True, read_only=True)
+
+	class Meta:
+		model = EstabelecimentoGeo
+		fields = [
+			"id",
+			"cnpj_completo",
+			"nome",
+			"categoria",
+			"endereco",
+			"telefone",
+			"cidade",
+			"cidade_name",
+			"latitude",
+			"longitude",
+			"imagens",
+		]
+		read_only_fields = ["id", "cidade_name", "imagens"]
+
+	def validate_cnpj_completo(self, value):
+		cleaned = (value or "").strip()
+		return cleaned or None
+
+
+# COORDENAÇÃO / SUPERUSUÁRIO: SOLICITAÇÕES DE CREDENCIAIS ==============================================================
+class ManagerAdminSolicitacaoSerializer(serializers.ModelSerializer):
+	tipo_vinculo_display = serializers.CharField(source="get_tipo_vinculo_display", read_only=True)
+	status_display = serializers.CharField(source="get_status_display", read_only=True)
+	tem_documento = serializers.SerializerMethodField()
+	documento_nome = serializers.SerializerMethodField()
+	usuario_criado_username = serializers.CharField(source="usuario_criado.username", read_only=True, allow_null=True)
+	analisado_por_username = serializers.CharField(source="analisado_por.username", read_only=True, allow_null=True)
+
+	class Meta:
+		model = SolicitacaoGestor
+		fields = [
+			"id",
+			"protocolo",
+			"nome",
+			"email",
+			"telefone",
+			"cargo",
+			"orgao",
+			"tipo_vinculo",
+			"tipo_vinculo_display",
+			"cidade_nome",
+			"igr_nome",
+			"modulos",
+			"username_sugerido",
+			"email_cadastro",
+			"justificativa",
+			"tem_documento",
+			"documento_nome",
+			"status",
+			"status_display",
+			"observacao_analise",
+			"usuario_criado",
+			"usuario_criado_username",
+			"analisado_por",
+			"analisado_por_username",
+			"analisado_em",
+			"email_enviado",
+			"erro_envio_email",
+			"created_at",
+		]
+		read_only_fields = [
+			"id",
+			"protocolo",
+			"tipo_vinculo_display",
+			"status",
+			"status_display",
+			"tem_documento",
+			"documento_nome",
+			"usuario_criado",
+			"usuario_criado_username",
+			"analisado_por",
+			"analisado_por_username",
+			"analisado_em",
+			"email_enviado",
+			"erro_envio_email",
+			"created_at",
+		]
+
+	def get_tem_documento(self, obj):
+		return bool(obj.documento_comprobatorio and obj.documento_comprobatorio.name)
+
+	def get_documento_nome(self, obj):
+		if not obj.documento_comprobatorio or not obj.documento_comprobatorio.name:
+			return None
+		return os.path.basename(obj.documento_comprobatorio.name)
+
+
+class ManagerAdminSolicitacaoAprovarSerializer(serializers.Serializer):
+	username = serializers.CharField(max_length=150)
+	password = serializers.CharField(write_only=True, min_length=8)
+	email = serializers.EmailField()
+	first_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+	last_name = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+	cidade = serializers.PrimaryKeyRelatedField(queryset=Cidade.objects.all(), required=False, allow_null=True)
+	igr = serializers.PrimaryKeyRelatedField(queryset=IGR.objects.all(), required=False, allow_null=True)
+	is_staff = serializers.BooleanField(required=False, default=False)
+	observacao_analise = serializers.CharField(required=False, allow_blank=True, default="")
+
+	def validate_username(self, value):
+		cleaned = (value or "").strip()
+		if not cleaned:
+			raise serializers.ValidationError("Informe o nome de usuário (login).")
+		if UserModel.objects.filter(username__iexact=cleaned).exists():
+			raise serializers.ValidationError("Já existe um usuário cadastrado com este login.")
+		return cleaned
+
+	def validate_password(self, value):
+		try:
+			validate_password(value)
+		except DjangoValidationError as exc:
+			raise serializers.ValidationError(list(exc.messages)) from exc
+		return value
+
+	def validate(self, attrs):
+		if attrs.get("cidade") is None and attrs.get("igr") is None:
+			raise serializers.ValidationError("Vincule o novo gestor a pelo menos um Município e/ou uma IGR.")
+		return attrs

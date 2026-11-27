@@ -1,16 +1,17 @@
 import logging
 import secrets
 
-from django.conf import settings
-from django.core.mail import EmailMessage
 from django.db.models import Count
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters, status, viewsets
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
 from receita_federal.models import Estabelecimento
+
+from .emails import send_new_request_notification_email
 
 from .filters import (
 	CidadeFilter,
@@ -50,8 +51,9 @@ class EstadoViewSet(viewsets.ReadOnlyModelViewSet):
 class IGRViewSet(viewsets.ReadOnlyModelViewSet):
 	queryset = IGR.objects.prefetch_related("image_relations", "contact_relations").all()
 	serializer_class = IGRSerializer
-	filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
+	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = IGRFilter
+	search_fields = ["name", "description"]
 	ordering_fields = ["name"]
 
 
@@ -63,8 +65,9 @@ class CidadeViewSet(viewsets.ReadOnlyModelViewSet):
 		.all()
 	)
 	serializer_class = CidadeSerializer
-	filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
+	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = CidadeFilter
+	search_fields = ["name", "ibge_code", "state__name", "igrs__name"]
 	ordering_fields = ["name"]
 
 	def get_serializer_class(self):
@@ -81,8 +84,9 @@ class EventoViewSet(viewsets.ReadOnlyModelViewSet):
 		.all()
 	)
 	serializer_class = EventoSerializer
-	filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
+	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = EventoFilter
+	search_fields = ["name", "description", "cidade__name", "cidade__igrs__name"]
 	ordering_fields = ["cidade", "start_date", "name", "popularity", "is_featured", "cidade__information__populacao"]
 
 
@@ -96,7 +100,7 @@ class PontoTuristicoViewSet(viewsets.ReadOnlyModelViewSet):
 	serializer_class = PontoTuristicoSerializer
 	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = PontoTuristicoFilter
-	search_fields = ["name", "description", "category", "cidade__name", "cidade__igr__name"]
+	search_fields = ["name", "description", "category", "cidade__name", "cidade__igrs__name"]
 	ordering_fields = ["cidade", "name", "popularity", "is_featured"]
 	ordering = ["-is_featured", "-popularity", "name"]
 
@@ -181,7 +185,7 @@ class MapaOverviewView(APIView):
 			"image_relations", "contact_relations"
 		)
 		estabelecimentos_qs = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state").prefetch_related(
-			"cidade__igrs"
+			"cidade__igrs", "image_relations"
 		)
 
 		return Response(
@@ -189,28 +193,35 @@ class MapaOverviewView(APIView):
 				"cidades": cidades_payload,
 				"pontos_turisticos": PontoTuristicoSerializer(pontos_qs, many=True, context={"request": request}).data,
 				"eventos": EventoSerializer(eventos_qs, many=True, context={"request": request}).data,
-				"estabelecimentos": EstabelecimentoGeoSerializer(estabelecimentos_qs, many=True).data,
+				"estabelecimentos": EstabelecimentoGeoSerializer(
+					estabelecimentos_qs, many=True, context={"request": request}
+				).data,
 			}
 		)
 
 
 # LOCAIS GEORREFERENCIADOS (RESTAURANTES, HOSPEDAGENS E SERVIÇOS) =======================================================
 class EstabelecimentoGeoViewSet(viewsets.ReadOnlyModelViewSet):
-	queryset = EstabelecimentoGeo.objects.select_related("cidade", "cidade__state").prefetch_related("cidade__igrs").all()
+	queryset = (
+		EstabelecimentoGeo.objects.select_related("cidade", "cidade__state")
+		.prefetch_related("cidade__igrs", "image_relations")
+		.all()
+	)
 	serializer_class = EstabelecimentoGeoSerializer
 	filter_backends = [DjangoFilterBackend, filters.OrderingFilter, filters.SearchFilter]
 	filterset_class = EstabelecimentoGeoFilter
-	search_fields = ["nome", "categoria", "endereco", "cidade__name", "cidade__igr__name"]
+	search_fields = ["nome", "categoria", "endereco", "cidade__name", "cidade__igrs__name"]
 	ordering_fields = ["nome", "categoria", "cidade"]
 	ordering = ["nome"]
 
 
 # SOLICITAÇÕES DE ACESSO / FALE CONOSCO =================================================================================
 class SolicitacaoGestorCreateView(APIView):
-	"""Registra solicitação de cadastro de gestor e envia notificação para a coordenação."""
+	"""Registra solicitação de cadastro de gestor e envia notificação HTML para a coordenação."""
 
 	throttle_classes = [ScopedRateThrottle]
 	throttle_scope = "solicitacoes"
+	parser_classes = [MultiPartParser, FormParser, JSONParser]
 
 	def post(self, request):
 		serializer = SolicitacaoGestorSerializer(data=request.data)
@@ -222,44 +233,16 @@ class SolicitacaoGestorCreateView(APIView):
 
 		solicitacao = serializer.save(protocolo=protocolo)
 
-		recipient = getattr(settings, "CONTACT_NOTIFICATION_EMAIL", "observatoriodoturismomg@gmail.com")
-		from_email = settings.DEFAULT_FROM_EMAIL or recipient
-		subject = f"[Observatório Regional do Turismo] Nova Solicitação de Gestor — {solicitacao.protocolo}"
-
-		vinculo_display = solicitacao.get_tipo_vinculo_display()
-		modulos_str = ", ".join(solicitacao.modulos) if solicitacao.modulos else "Não informado"
-		body = (
-			f"Nova solicitação de cadastro de gestor recebida pelo portal Fale Conosco.\n\n"
-			f"Protocolo: {solicitacao.protocolo}\n"
-			f"Nome completo: {solicitacao.nome}\n"
-			f"E-mail de contato: {solicitacao.email}\n"
-			f"Telefone: {solicitacao.telefone}\n"
-			f"Cargo: {solicitacao.cargo}\n"
-			f"Órgão / Secretaria / Entidade: {solicitacao.orgao or 'Não informado'}\n"
-			f"Tipo de vínculo: {vinculo_display}\n"
-			f"Município informado: {solicitacao.cidade_nome or 'Não informado'}\n"
-			f"IGR informada: {solicitacao.igr_nome or 'Não informado'}\n"
-			f"Módulos desejados: {modulos_str}\n"
-			f"E-mail sugerido para login: {solicitacao.email_cadastro or solicitacao.email}\n\n"
-			f"Justificativa / Mensagem:\n{solicitacao.justificativa or 'Nenhuma justificativa adicional.'}\n"
-		)
-
 		email_sent = False
+		recipient = ""
 		try:
-			msg = EmailMessage(
-				subject=subject,
-				body=body,
-				from_email=from_email,
-				to=[recipient],
-				reply_to=[solicitacao.email],
-			)
-			msg.send(fail_silently=False)
+			recipient = send_new_request_notification_email(solicitacao)
 			email_sent = True
 			solicitacao.email_enviado = True
 			solicitacao.erro_envio_email = ""
 			solicitacao.save(update_fields=["email_enviado", "erro_envio_email"])
 		except Exception as exc:
-			logger.exception("Falha ao enviar e-mail da solicitação %s para %s", solicitacao.protocolo, recipient)
+			logger.exception("Falha ao enviar e-mail da solicitação %s", solicitacao.protocolo)
 			solicitacao.email_enviado = False
 			solicitacao.erro_envio_email = str(exc)[:500]
 			solicitacao.save(update_fields=["email_enviado", "erro_envio_email"])

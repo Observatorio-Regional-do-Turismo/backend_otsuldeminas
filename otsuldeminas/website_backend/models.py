@@ -111,8 +111,8 @@ class Estado(InformacaoBasica):
 class IGR(InformacaoBasica):
 	id = models.BigAutoField(primary_key=True)
 
-	image_relations = GenericRelation(Imagem, related_query_name="estado")
-	contact_relations = GenericRelation(Contato, related_query_name="estado")
+	image_relations = GenericRelation(Imagem, related_query_name="igr")
+	contact_relations = GenericRelation(Contato, related_query_name="igr")
 
 	class Meta:
 		verbose_name = "IGR"
@@ -328,6 +328,7 @@ class EstabelecimentoGeo(models.Model):
 		decimal_places=6,
 		validators=[MinValueValidator(-180), MaxValueValidator(180)],
 	)
+	image_relations = GenericRelation(Imagem, related_query_name="estabelecimento_geo")
 
 	class Meta:
 		verbose_name = "Local Georreferenciado"
@@ -337,6 +338,10 @@ class EstabelecimentoGeo(models.Model):
 
 	def __str__(self):
 		return f"{self.nome} ({self.categoria} - {self.cidade})"
+
+	@property
+	def imagens(self):
+		return self.image_relations.all()
 
 
 # GESTOR CIDADE ========================================================================================================
@@ -405,6 +410,11 @@ class SolicitacaoGestor(models.Model):
 		IGR = "igr", "IGR"
 		AMBAS = "ambas", "Município e IGR"
 
+	class Status(models.TextChoices):
+		PENDENTE = "pendente", "Pendente"
+		APROVADA = "aprovada", "Aprovada"
+		RECUSADA = "recusada", "Recusada"
+
 	id = models.BigAutoField(primary_key=True)
 	protocolo = models.CharField(max_length=40, unique=True)
 	nome = models.CharField(max_length=255)
@@ -416,9 +426,31 @@ class SolicitacaoGestor(models.Model):
 	cidade_nome = models.CharField(max_length=255, blank=True)
 	igr_nome = models.CharField(max_length=255, blank=True)
 	modulos = models.JSONField(default=list, blank=True)
+	username_sugerido = models.CharField(max_length=150, blank=True)
 	email_cadastro = models.EmailField(blank=True)
 	justificativa = models.TextField(blank=True)
-	status = models.CharField(max_length=20, default="pendente")
+	documento_comprobatorio = models.FileField(
+		upload_to="website/solicitacoes_documentos/",
+		null=True,
+		blank=True,
+	)
+	status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDENTE)
+	observacao_analise = models.TextField(blank=True)
+	usuario_criado = models.ForeignKey(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.SET_NULL,
+		null=True,
+		blank=True,
+		related_name="solicitacoes_aprovadas",
+	)
+	analisado_por = models.ForeignKey(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.SET_NULL,
+		null=True,
+		blank=True,
+		related_name="solicitacoes_analisadas",
+	)
+	analisado_em = models.DateTimeField(null=True, blank=True)
 	email_enviado = models.BooleanField(default=False)
 	erro_envio_email = models.TextField(blank=True)
 	created_at = models.DateTimeField(auto_now_add=True)
@@ -427,6 +459,7 @@ class SolicitacaoGestor(models.Model):
 		verbose_name = "Solicitação de Gestor"
 		verbose_name_plural = "Solicitações de Gestores"
 		ordering = ["-created_at", "-id"]
+		indexes = [models.Index(fields=["status", "-created_at"])]
 
 	def __str__(self):
 		return f"{self.protocolo} — {self.nome} ({self.email})"
